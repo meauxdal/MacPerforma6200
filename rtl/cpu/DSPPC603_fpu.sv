@@ -56,7 +56,7 @@
 
 module DSPPC603_fpu
 #(
-	parameter int OPERAND_REG = 0
+	parameter int OPERAND_REG = 0            // (no longer used: operands always reach the first stage directly)
 )
 (
 	input  logic        clk,
@@ -66,6 +66,7 @@ module DSPPC603_fpu
 
 	input  logic        req_valid,
 	output logic        req_ready,
+	input  logic        req_own,     // the requester waits for this request's answer; the others' it always takes at once
 	output logic        req_simple,  // the request presented is answered in its own cycle, from no state: keep presenting it until the answer is taken
 	input  DSPPC603_pkg::fpu_ctl_t ctl,
 	input  logic [63:0] a,           // frA
@@ -428,77 +429,77 @@ always_comb begin : special_results
 end
 
 // ---- state -----------------------------------------------------------------
-typedef enum logic [4:0] {
-	S_IDLE,
-	S_OPND,     // OPERAND_REG: the operands are in their registers
-	S_PREA,     // normalise denormal operands, two cycles each
-	S_PREB,
-	S_PREC,
-	S_MUL1,     // partial products; alignment distance
-	S_ALGN,     // fadd, fsub: no product to form; alignment distance and aligned addend at once
-	S_MUL2,     // product; aligned addend
-	S_ADD,      // magnitude of product +/- addend
-	S_LZC,      // leading zeros counted: a sum that may have cancelled (the rest know theirs)
-	S_NORM,     // normalise; where to round
-	S_SHIFT,    // bring the rounding point to bit 0 (integers and denormals; the rest round from S_NORM)
-	S_ROUND,    // round, range checks, pack
-	S_DIV0,     // divide set-up
-	S_DIV,      // two quotient bits per cycle
-	S_RSQ       // reciprocal square root estimate
-} state_t;
-
-// The unit is two halves with their own state, so that a second operation
-// can be in the front (the request, the normaliser, the multiplier or
-// fadd's alignment, the divider, the estimate) while the first is in the
-// back (the adder, the count, normalise, shift, round) and a third waits in
-// the answer's registers (fin_*, fin_v). state is the back's; the front hands
-// over when the back is free (hand_now, below). Each half moves on by the
-// next one's registered state alone, never by the requester's readiness
-// (75 MHz: MEM's room was in front of every register here).
-state_t state;
-logic   fin_v;             // an answer is presented, until it is taken
+// The front holds one operation: the request's first stage (the multiplier's
+// partial products, or fadd's alignment), or what is no pipeline: denormal
+// operands, the divider, the estimate, a compare.
 typedef enum logic [3:0] {
 	F_IDLE,
-	F_OPND,     // OPERAND_REG: the operands are in their registers; a compare waits for the back here
-	F_PREA,
+	F_OPND,     // a compare, from the operand registers
+	F_PREA,     // normalise denormal operands, two cycles each
 	F_PREB,
 	F_PREC,
-	F_MUL1,
-	F_ALGN,
-	F_MUL2,
-	F_DIV0,
-	F_DIV,
-	F_RSQ,
-	F_SPEC      // a special result (no arithmetic) waiting for the back
+	F_MUL1,     // partial products; alignment distance
+	F_ALGN,     // fadd, fsub: no product to form; alignment distance and aligned addend at once
+	F_DIV0,     // divide set-up
+	F_DIV,      // two quotient bits per cycle
+	F_RSQ,      // reciprocal square root estimate
+	F_SPEC      // a special result found in one of the other states joins the pipeline
 } fstate_t;
 fstate_t fstate;
 
-// request, as latched: the front's copy (f_*) while the operation is in
-// the front, the back's (the names the stages always had) after the handoff
-logic        f_sgl, f_int, f_div, f_rsq, f_neg, f_rc;
-logic [1:0]  f_rn;
-logic [31:0] f_fpscr;
-logic        sgl_q;        // round to single precision
-logic        int_q;        // convert to integer
-logic        div_q;
-logic        rsq_q;
-logic        neg_q;
-logic        rc_q;
-logic [1:0]  rn_q;         // rounding mode in effect
-logic [31:0] fpscr_q;
+// Behind it a pipeline, an operation a cycle: M (the product; the aligned
+// addend), A (the sum's magnitude), N (normalise; where to round), R (round,
+// range checks, pack) and the answer's registers, fin_*. fadd skips M when it
+// is empty, and fmul skips A. It all moves together, or holds: while N counts
+// the leading zeros of a sum that may have cancelled (lzc_q, two cycles),
+// while R shifts an integer or a denormal to its rounding point (shf_q), and
+// while the requester's own answer waits for it. All of that is from
+// registers, so the requester's readiness enables nothing here (75 MHz).
+typedef struct packed {
+	logic       own;           // the requester waits for the answer itself (the rest are taken as they come)
+	logic       sp;            // a special result: it is in sp_fifo
+	logic       sgl;           // round to single precision
+	logic       int_;          // convert to integer
+	logic       neg;
+	logic [1:0] rn;            // rounding mode in effect
+	logic [7:0] en;            // FPSCR's low byte: the enables, NI, RN
+} fctl_t;
+fctl_t f_c, m_c, a_c, n_c, r_c;   // the front's, and each stage's
+logic  v_m, v_a, v_n, v_r, fin_v;
+logic [1:0] lzc_q;
+logic  shf_q;
+logic  fin_own;
+wire   hold  = (|lzc_q) | shf_q | (fin_v & fin_own);
+wire   empty = ~(v_m | v_a | v_n | v_r | fin_v);
+logic  f_div, f_rsq;
 
 // x * y + z, or x / z
 logic [52:0] mx, my, mz;
 logic signed [13:0] ex, ey, ez;
 logic signed [13:0] ex_p56, ex_m108, ex_m52;   // ex + 56, - 108, - 52, as loaded: fadd's alignment
-logic        s_p_f, s_z_f; // the signs below, while in the front
-logic        s_p;          // sign of the product or quotient
-logic        s_z;          // sign the addend contributes with
+logic        s_p_f, s_z_f; // sign of the product or quotient; sign the addend contributes with
 logic        p_zero;       // no product
 logic        z_zero;       // no addend
+logic [52:0] m_mz;         // M's addend, signs and flags
+logic        m_sp, m_sz, m_alone;   // (m_alone: a product and no addend)
+logic        s_p, s_z;     // A's signs
+
+// the special results on their way down the pipeline: found in the cycle
+// after the request, kept in spx for one more, then in a small FIFO that R's
+// operation takes its own from
+typedef struct packed {
+	logic [63:0] result;
+	logic [31:0] set;
+	logic        fprf_we;
+} spec_t;
+spec_t      spx, sp_out;
+logic       spx_v;
+spec_t      sp_fifo [4];
+logic [1:0] sp_w, sp_r;
+assign sp_out = sp_fifo[sp_r];
 
 // the answer
-logic [31:0] fin_fpscr;    // the FPSCR its operation saw (its enables)
+logic [7:0]  fin_en;       // the enables its operation saw
 logic [63:0] fin_result;
 logic [31:0] fin_set;
 logic        fin_fr;
@@ -508,9 +509,6 @@ logic        fin_den;      // the result was denormalised in its own format
 logic        fin_compare;
 logic [31:0] fin_cmp_fpscr, fin_cmp_set;
 logic [3:0]  fin_cmp_cr;
-
-wire ue = fpscr_q[B_UE];
-wire oe = fpscr_q[B_OE];
 
 // ---- operand normaliser (denormal inputs only) -----------------------------
 logic [52:0] pre_in;
@@ -555,7 +553,7 @@ wire signed [13:0] pre_adj = $signed({8'd0, pre_lz_q});
 // (c[52:28] + c[27]) * 2**28. The product is then at most frA * 2**53: it
 // still fits bits 105..0 with its leading one at 105 or 104. (frB alone,
 // fadd's 1.0, frsp's absent product: bit 27 and the low field are zero.)
-wire c_round = f_sgl;
+wire c_round = f_c.sgl;
 logic [53:0]  pp_ll;
 logic [52:0]  pp_lh;
 logic [52:0]  pp_hl;
@@ -573,7 +571,8 @@ wire [105:0] p_sum  = {pp_hh, 54'd0} + {25'd0, pp_mid, 27'd0} + {52'd0, pp_ll};
 // it: the product is then entirely below the rounding point.
 logic signed [13:0] e_win_f;    // the two below, as the front makes them
 logic [7:0]         sr_f;
-logic signed [13:0] e_win;      // weight of window bit 0
+logic signed [13:0] e_win;      // weight of window bit 0 (A's; N's is e_win_n)
+logic signed [13:0] e_win_n;
 logic [7:0]         sr;
 logic [160:0]       zal;
 logic               zst;
@@ -581,14 +580,6 @@ logic               zst;
 wire signed [13:0] e_prod = ex + ey;
 wire signed [13:0] e_dist = e_prod - ez + 14'sd108;
 wire               pin_z  = p_zero | (~z_zero & e_dist[13]);
-// the back is free for a handoff: idle, or its result moves to the answer's
-// registers at this edge
-// (every operation answers from those: the rounding, the range checks and
-// the result's class were in front of the completion queue's RAM)
-wire               back_free = (state == S_IDLE) | ((state == S_ROUND) & ~fin_v);
-// ... and the answer's registers, for a result that skips the back, in order
-wire               fin_free  = (state == S_IDLE) & ~fin_v;
-
 function automatic logic [161:0] align_z(input logic [52:0] m, input logic [7:0] amount);
 	logic [160:0] v;
 	logic         s;
@@ -694,15 +685,23 @@ wire        sub_p_big  = (sr >= add_plz + 8'd2);
 wire [7:0]  sub_lz     = sub_z_big ? (sr + 8'd1) : (add_plz + 8'd1);
 
 // ---- normalise -------------------------------------------------------------
-logic [7:0]  lz_cnt;
 logic [7:0]  lz_q;
 logic        rzero_q;      // exactly zero
 
-DSPPC603_lzc #(.WIDTH(162)) r_lzc
-(
-	.in    (r_q),
-	.count (lz_cnt)
-);
+// the count, in two cycles: the first group of 16 bits that is not zero, then
+// its leading zeros (ones pad the end, so that a zero sum counts 162)
+wire [175:0] lz_pad = {r_q, 14'h3FFF};
+logic [3:0]  lz_grp, lz_grp_q;
+logic [15:0] lz_bits_q;
+logic [3:0]  lz_fine;
+always_comb begin
+	lz_grp = 4'd10;
+	for (int g = 10; g >= 0; g--)
+		if (|lz_pad[175 - 16*g -: 16]) lz_grp = 4'(g);
+	lz_fine = 4'd0;
+	for (int k = 0; k < 16; k++)
+		if (lz_bits_q[k]) lz_fine = 4'd15 - 4'(k);
+end
 
 wire [161:0] norm_raw = r_q << lz_q;
 // An effective addition's count assumed a carry into the place above, an
@@ -731,21 +730,21 @@ function automatic logic st_below(input logic [161:0] r, input logic [7:0] k, in
 	end
 endfunction
 wire st_w1 = st_below(r_q, 8'd97, lz_q);
-wire st_r1 = st_below(r_q, sgl_q ? 8'd136 : 8'd107, lz_q);
+wire st_r1 = st_below(r_q, n_c.sgl ? 8'd136 : 8'd107, lz_q);
 wire st_w0 = st_w1 | norm_raw[97];
-wire st_r0 = st_r1 | (sgl_q ? norm_raw[136] : norm_raw[107]);
+wire st_r0 = st_r1 | (n_c.sgl ? norm_raw[136] : norm_raw[107]);
 /* synthesis translate_off */
 always_ff @(posedge clk)
-	if (~reset & (state == S_NORM) &
-	    ((st_w1 != (|norm_raw[96:0])) | (st_r1 != (sgl_q ? |norm_raw[135:0] : |norm_raw[106:0]))))
+	if (~reset & v_n & ~n_c.sp & (lzc_q == 2'd0) &
+	    ((st_w1 != (|norm_raw[96:0])) | (st_r1 != (n_c.sgl ? |norm_raw[135:0] : |norm_raw[106:0]))))
 		$fatal(1, "the masked sticky bits differ from the shifted sum's");
 /* synthesis translate_on */
 
 // exponent of the leading one, and where rounding happens: made for
 // both n_fix values beside the shifter, n_fix (the shifted top bit) then
 // only selecting, so that no adder or compare follows the shift
-wire signed [13:0] emin    = sgl_q ? -14'sd126 : -14'sd1022;
-wire signed [13:0] top0    = e_win + 14'sd161 - $signed({6'd0, lz_q});
+wire signed [13:0] emin    = n_c.sgl ? -14'sd126 : -14'sd1022;
+wire signed [13:0] top0    = e_win_n + 14'sd161 - $signed({6'd0, lz_q});
 wire signed [13:0] top1    = top0 - 14'sd1;
 wire               tiny0   = (top0 < emin);
 wire               tiny1   = (top1 < emin);
@@ -832,6 +831,7 @@ wire signed [13:0] rsq_exp  = -rsq_half - 14'sd1;             // odd and even al
 wire [10:0]        rsq_bexp = rsq_exp[10:0] + 11'd1023;
 
 // ---- round and pack --------------------------------------------------------
+logic        rr_sign, rr_zero;      // R's sign, and an exact zero
 logic [63:0] rnd_result;
 logic [31:0] rnd_set;
 logic        rnd_fr;
@@ -839,7 +839,7 @@ logic        rnd_fi;
 logic        rnd_den;
 
 // non-IEEE mode: a result that would be denormalised becomes a signed zero
-wire ni_flush = den_q & fpscr_q[2] & ~rzero_q;
+wire ni_flush = den_q & r_c.en[2] & ~rr_zero;
 
 always_comb begin : round_pack
 	logic        sign;
@@ -858,9 +858,9 @@ always_comb begin : round_pack
 	logic [31:0] ival;
 	logic        iovf;
 
-	sign    = r_sign;
+	sign    = rr_sign;
 	inexact = rb_q | sk_q;
-	case (rn_q)
+	case (r_c.rn)
 		2'b00:   up = rb_q & (sk_q | k_q[0]);
 		2'b01:   up = 1'b0;
 		2'b10:   up = inexact & ~sign;
@@ -868,7 +868,7 @@ always_comb begin : round_pack
 	endcase
 	kr = {1'b0, k_q} + {64'd0, up};
 
-	to_inf = (rn_q == 2'b00) | ((rn_q == 2'b10) & ~sign) | ((rn_q == 2'b11) & sign);
+	to_inf = (r_c.rn == 2'b00) | ((r_c.rn == 2'b10) & ~sign) | ((r_c.rn == 2'b11) & sign);
 
 	rnd_set = 32'd0;
 	rnd_fr  = up;
@@ -885,7 +885,7 @@ always_comb begin : round_pack
 	ival    = 32'd0;
 	iovf    = 1'b0;
 
-	if (int_q) begin
+	if (r_c.int_) begin
 		// magnitude above 2**31 - 1, or above 2**31 for a negative value
 		iovf = sign ? ((|kr[64:32]) | (kr[31] & (|kr[30:0]))) : (|kr[64:31]);
 		if (iovf)      ival = sign ? 32'h80000000 : 32'h7FFFFFFF;
@@ -903,7 +903,7 @@ always_comb begin : round_pack
 		// identity for every exponent in range; outside it (an enabled
 		// underflow or overflow in single precision whose adjusted exponent
 		// still does not fit a double) it is what a 604 delivers (measured).
-		if (sgl_q) begin
+		if (r_c.sgl) begin
 			// A single-precision denormal is delivered as a normalised
 			// double: shift the rounded bits back up to find it.
 			snorm   = kr[24:0] << (den_q ? tc_q : 5'd0);
@@ -912,7 +912,7 @@ always_comb begin : round_pack
 			frac    = {carry ? 23'd0 : snorm[22:0], 29'd0};
 			is_zero = (kr[24:0] == 25'd0);
 			ovf     = ~den_q & (e_res > 14'sd127);
-			if (ovf & oe) e_res = e_res - 14'sd192;
+			if (ovf & r_c.en[B_OE]) e_res = e_res - 14'sd192;
 			b14     = e_res + 14'sd1023;
 			bexp    = {b14[11] ^ b14[10], b14[9:0]};
 			rnd_den = den_q & (e_res < -14'sd126);    // (rounding can carry into the smallest normal)
@@ -929,37 +929,37 @@ always_comb begin : round_pack
 			e_res   = top_q + $signed({13'd0, carry});
 			frac    = carry ? 52'd0 : kr[51:0];
 			ovf     = (e_res > 14'sd1023);
-			if (ovf & oe) e_res = e_res - 14'sd1536;
+			if (ovf & r_c.en[B_OE]) e_res = e_res - 14'sd1536;
 			b14     = e_res + 14'sd1023;
 			bexp    = {b14[11] ^ b14[10], b14[9:0]};
 		end
 
-		if (rzero_q)
+		if (rr_zero)
 			// an exact zero sum: positive, except when rounding down
-			rnd_result = {(fpscr_q[1:0] == 2'b11) ^ neg_q, 63'd0};
+			rnd_result = {(r_c.en[1:0] == 2'b11) ^ r_c.neg, 63'd0};
 		else if (is_zero | ni_flush)
-			rnd_result = {sign ^ neg_q, 63'd0};
-		else if (ovf & ~oe) begin
-			if (to_inf)     rnd_result = {sign ^ neg_q, 11'h7FF, 52'd0};
-			else if (sgl_q) rnd_result = {sign ^ neg_q, 63'h47EFFFFFE0000000};
-			else            rnd_result = {sign ^ neg_q, 63'h7FEFFFFFFFFFFFFF};
+			rnd_result = {sign ^ r_c.neg, 63'd0};
+		else if (ovf & ~r_c.en[B_OE]) begin
+			if (to_inf)     rnd_result = {sign ^ r_c.neg, 11'h7FF, 52'd0};
+			else if (r_c.sgl) rnd_result = {sign ^ r_c.neg, 63'h47EFFFFFE0000000};
+			else            rnd_result = {sign ^ r_c.neg, 63'h7FEFFFFFFFFFFFFF};
 		end
 		else
-			rnd_result = {sign ^ neg_q, bexp, frac};
+			rnd_result = {sign ^ r_c.neg, bexp, frac};
 
 		// A disabled overflow is always inexact. FR is left as the rounding
 		// of the significand set it, which is what the 604 does. A result
 		// flushed in non-IEEE mode is an inexact underflow, exact or not.
-		rnd_fi = inexact | (ovf & ~oe) | ni_flush;
+		rnd_fi = inexact | (ovf & ~r_c.en[B_OE]) | ni_flush;
 		rnd_set[B_OX] = ovf;
 		rnd_set[B_XX] = rnd_fi;
-		rnd_set[B_UX] = tiny_q & (ue | inexact | ni_flush);
+		rnd_set[B_UX] = tiny_q & (r_c.en[B_UE] | inexact | ni_flush);
 
 		if (ni_flush) begin
 			rnd_fr  = 1'b0;
 			rnd_den = 1'b0;
 		end
-		if (rzero_q) begin
+		if (rr_zero) begin
 			rnd_set = 32'd0;
 			rnd_fr  = 1'b0;
 			rnd_fi  = 1'b0;
@@ -970,58 +970,35 @@ end
 
 // ---- sequencing ------------------------------------------------------------
 wire op_compare = (ictl.op == FPU_CMPU) | (ictl.op == FPU_CMPO);
-// a request arrives: the front is free, and for a move or select
-// (answered in the request cycle) the back holds no answer it would meet
-wire take     = req_valid & (fstate == F_IDLE) & (~op_simple | fin_free);
-wire go       = (OPERAND_REG != 0) ? (fstate == F_OPND) : take;           // ... and its operands are in hand
-wire start    = go & ~op_simple;
-wire cmp_q    = (ctl_q.op == FPU_CMPU) | (ctl_q.op == FPU_CMPO);
+// a request arrives: the front is free, or its first stage moves on now. A
+// move or select (answered from no state) and a compare wait until nothing
+// is under way.
+wire st1      = (fstate == F_MUL1) | (fstate == F_ALGN);
+wire front_ok = (fstate == F_IDLE) | (st1 & ~hold);
+assign req_ready = op_simple ? ((fstate == F_IDLE) & empty) : front_ok;
+wire take     = req_valid & req_ready;
+wire start    = take & ~op_simple;
 wire need_pre = (use_a & a_den) | (use_b & b_den) | (use_c & c_den);
 wire sb_eff   = b_s ^ op_sub;                                             // sign frB contributes with
 wire s_prod   = a_s ^ c_s;
 
-logic sp_check;   // the cycle after start: a special result overrides the stage begun
-logic flush_q;    // the flush, a cycle late (see the handoff)
+logic sp_check;   // the front's operation has not been looked at for a special result
+logic flush_q;    // the flush, a cycle late
+wire  sp_any   = sp_check & sp_valid;
+wire  hand_sp  = sp_any & empty;                     // straight to the answer
+wire  sp_found = sp_any & ~empty;                    // in its turn
 
-// the front's handoff to the back: a compare's result, a special result
-// (the cycle after the start, or held in F_SPEC), or the arithmetic's
-// product and addend (the divider's quotient, the estimate), when the back
-// is free; the operation's control goes with it
-wire hand_cmp  = (fstate == F_OPND) & cmp_q;
-wire hand_spec = (fstate == F_SPEC) | (sp_check & sp_valid);
-wire hand_data = (fstate == F_ALGN) | (fstate == F_MUL2) | ((fstate == F_DIV) & (d_cnt == 5'd0));
-wire hand_rsq  = (fstate == F_RSQ) & ~hand_spec;
-// a compare, a special result and the estimate go to the answer directly
-wire hand_fin  = fin_free & (hand_cmp | hand_spec | hand_rsq);
-wire hand_back = back_free & hand_data & ~hand_spec;
-wire hand_now  = hand_fin | hand_back;
+// what enters each stage as the pipeline moves
+wire algn_a  = (fstate == F_ALGN) & ~v_m;            // the front's fadd straight into A
+wire m_to_n  = v_m & m_alone & ~v_a;                 // M's product straight into N
+wire div_n   = (fstate == F_DIV) & (d_cnt == 5'd0) & ~sp_check & ~v_m & ~v_a;
+// results that go to the answer without the pipeline, once it is empty
+wire hand_cmp = (fstate == F_OPND) & empty;
+wire hand_rsq = (fstate == F_RSQ) & ~sp_check & empty;
 
 always_ff @(posedge clk) begin
 	// ---- the front -----------------------------------------------------------
 	case (fstate)
-	F_IDLE: begin
-		// (taken every idle cycle: the request, behind EX's stall, is then
-		// not the enable of these flops, only of the state)
-		a_q       <= a;
-		b_q       <= b;
-		c_q       <= c;
-		ka_q      <= cls_a;
-		kb_q      <= cls_b;
-		kc_q      <= cls_c;
-		ctl_q     <= ctl;
-		fpscr_i_q <= fpscr_in;
-		if (take) begin
-			if ((OPERAND_REG != 0) | (ctl.op == FPU_CMPU) | (ctl.op == FPU_CMPO))
-				fstate <= F_OPND;
-		end
-	end
-
-	F_OPND: begin
-		// Moves and selects answer here (OPERAND_REG); a compare's result goes
-		// to the back when it is free (hand_now, below).
-		if (op_simple & ~cmp_q & resp_ready) fstate <= F_IDLE;
-	end
-
 	F_PREA: begin
 		pre_lz_q  <= pre_lz;
 		pre_phase <= ~pre_phase;
@@ -1052,54 +1029,6 @@ always_ff @(posedge clk) begin
 		end
 	end
 
-	F_MUL1: begin
-		pp_ll <= c_round ? (my[27] ? {mx[26:0], 27'd0} : 54'd0) :
-		                   {27'd0, mx[26:0]}  * {27'd0, my[26:0]};
-		pp_lh <= {26'd0, mx[26:0]}  * {27'd0, my[52:27]};
-		pp_hl <= c_round ? (my[27] ? {mx[52:27], 27'd0} : 53'd0) :
-		                   {27'd0, mx[52:27]} * {26'd0, my[26:0]};
-		pp_hh <= {26'd0, mx[52:27]} * {26'd0, my[52:27]};
-		e_win_f <= pin_z ? (ez - 14'sd108) : e_prod;
-		sr_f    <= pin_z ? 8'd0 : (e_dist > 14'sd163) ? 8'd163 : e_dist[7:0];
-		fstate  <= F_MUL2;
-	end
-
-	F_ALGN: begin
-		// The product is a * 1.0 exactly: the operand at bits 104-52, as
-		// F_MUL2 would sum it. The distance and the aligned addend in one
-		// cycle (the exponents are registers here).
-		if (back_free) begin
-			e_win <= a_pin ? (ez - 14'sd108) : e_prod;
-			sr    <= algn_sr;
-			p_q   <= {1'b0, mx, 52'd0};
-			zal   <= algn_zal;
-			zst   <= algn_st;
-			if (z_zero & ~p_zero) begin              // no addend: the operand is the sum
-				r_q      <= {57'd0, mx, 52'd0};
-				r_sign   <= s_p_f;
-				r_sticky <= 1'b0;
-				lz_q     <= 8'd57;
-				rzero_q  <= 1'b0;
-			end
-		end
-	end
-
-	F_MUL2: begin
-		if (back_free) begin
-			p_q <= p_sum;
-			{zal, zst} <= align_z(mz, sr_f);
-			e_win <= e_win_f;
-			sr    <= sr_f;
-			if (z_zero & ~p_zero) begin              // no addend (fmul): the product is the sum,
-				r_q      <= {56'd0, p_sum};          // its top at bit 105 or 104 (normalised operands)
-				r_sign   <= s_p_f;
-				r_sticky <= 1'b0;
-				lz_q     <= p_sum[105] ? 8'd56 : 8'd57;
-				rzero_q  <= 1'b0;
-			end
-		end
-	end
-
 	F_DIV0: begin
 		// operands are normalised: the quotient is in (1/2, 2)
 		if (mx >= mz) begin
@@ -1111,142 +1040,262 @@ always_ff @(posedge clk) begin
 			d_quo <= 57'd0;
 		end
 		d_three <= {2'b00, mz} + {1'b0, mz, 1'b0};
-		d_cnt   <= f_sgl ? 5'd13 : 5'd27;         // steps, less one
+		d_cnt   <= f_c.sgl ? 5'd13 : 5'd27;       // steps, less one
 		fstate  <= F_DIV;
 	end
 
 	F_DIV: begin
 		// (the last step is not taken: the quotient and the remainder go to
-		// the back from d_quo_next and d_next as they stand)
+		// N from d_quo_next and d_next as they stand)
 		if (d_cnt != 5'd0) begin
 			d_rem <= d_next;
 			d_quo <= d_quo_next;
 			d_cnt <= d_cnt - 5'd1;
 		end
-		if ((d_cnt == 5'd0) & back_free) begin
+		else if (div_n & ~hold) fstate <= F_IDLE;
+	end
+
+	F_SPEC: if (~hold) fstate <= F_IDLE;
+	default: ;
+	endcase
+	if (hand_cmp | hand_rsq | (hand_sp & ~st1)) fstate <= F_IDLE;
+
+	// The special results: of an operation that enters the pipeline now, in
+	// spx beside it; in the front's other states the operation stops there
+	// and enters as a special one
+	if (~hold) begin
+		spx     <= '{sp_result, sp_set, sp_fprf_we};
+		spx_v   <= (st1 & sp_found) | (fstate == F_SPEC);
+		if (fstate == F_SPEC) spx <= spx;
+		if (sp_check) sp_check <= 1'b0;
+		if (sp_found & ~st1) fstate <= F_SPEC;
+		if (spx_v) begin
+			sp_fifo[sp_w] <= spx;
+			sp_w <= sp_w + 2'd1;
+		end
+	end
+
+	// ---- M -------------------------------------------------------------------
+	if (~hold) begin
+		v_m    <= (st1 & ~algn_a & ~hand_sp) | (fstate == F_SPEC);
+		m_c    <= f_c;
+		m_c.sp <= sp_found | (fstate == F_SPEC);
+		pp_ll <= c_round ? (my[27] ? {mx[26:0], 27'd0} : 54'd0) :
+		                   {27'd0, mx[26:0]}  * {27'd0, my[26:0]};
+		pp_lh <= {26'd0, mx[26:0]}  * {27'd0, my[52:27]};
+		pp_hl <= c_round ? (my[27] ? {mx[52:27], 27'd0} : 53'd0) :
+		                   {27'd0, mx[52:27]} * {26'd0, my[26:0]};
+		pp_hh <= {26'd0, mx[52:27]} * {26'd0, my[52:27]};
+		// (no addend: as one shifted out below the product)
+		e_win_f <= pin_z ? (ez - 14'sd108) : e_prod;
+		sr_f    <= pin_z ? 8'd0 : (z_zero | (e_dist > 14'sd163)) ? 8'd163 : e_dist[7:0];
+		m_mz    <= mz;
+		m_sp    <= s_p_f;
+		m_sz    <= s_z_f;
+		m_alone <= z_zero & ~p_zero;
+	end
+
+	// ---- A -------------------------------------------------------------------
+	if (~hold) begin
+		v_a <= (algn_a & ~hand_sp) | (v_m & ~m_to_n);
+		if (~v_m) begin
+			// The product is a * 1.0 exactly: the operand at bits 104-52, as M
+			// would sum it. The distance and the aligned addend in one cycle
+			// (the exponents are registers here).
+			a_c    <= f_c;
+			a_c.sp <= sp_found;
+			s_p    <= s_p_f;
+			s_z    <= s_z_f;
+			e_win  <= a_pin ? (ez - 14'sd108) : e_prod;
+			sr     <= z_zero & ~p_zero ? 8'd163 : algn_sr;
+			p_q    <= {1'b0, mx, 52'd0};
+			zal    <= algn_zal;
+			zst    <= algn_st;
+		end
+		else begin
+			a_c   <= m_c;
+			s_p   <= m_sp;
+			s_z   <= m_sz;
+			e_win <= e_win_f;
+			sr    <= sr_f;
+			p_q   <= p_sum;
+			{zal, zst} <= align_z(m_mz, sr_f);
+		end
+	end
+
+	// ---- N -------------------------------------------------------------------
+	if (~hold) begin
+		v_n   <= v_a | m_to_n | div_n;
+		lzc_q <= 2'd0;
+		if (v_a) begin
+			n_c      <= a_c;
+			e_win_n  <= e_win;
+			r_q      <= r_next;
+			r_sign   <= r_next_sign;
+			r_sticky <= zst;
+			rzero_q  <= 1'b0;
+			if (add_fast & (|add_win)) lz_q <= add_lz;
+			// an effective addition cannot cancel: the sum's leading one is at
+			// the larger term's top place or one above; count for the place
+			// above, and N shifts once more if that is zero
+			else if (~eff_sub) lz_q <= add_lz_eff;
+			else if (sub_z_big | sub_p_big) lz_q <= sub_lz;
+			else lzc_q <= {1'b0, ~a_c.sp};
+		end
+		else if (v_m) begin
+			// no addend (fmul): the product is the sum, its top at bit 105 or
+			// 104 (normalised operands)
+			n_c      <= m_c;
+			e_win_n  <= e_win_f;
+			r_q      <= {56'd0, p_sum};
+			r_sign   <= m_sp;
+			r_sticky <= 1'b0;
+			lz_q     <= p_sum[105] ? 8'd56 : 8'd57;
+			rzero_q  <= 1'b0;
+		end
+		else begin
 			// the first quotient bit lands on window bit 161; the quotient of
 			// normalised operands is in (1/2, 2), so it or the next is the top
-			r_q      <= f_sgl ? {d_quo_next[28:0], 133'd0} : {d_quo_next, 105'd0};
+			n_c      <= f_c;
+			e_win_n  <= ex - ez - 14'sd161;
+			r_q      <= f_c.sgl ? {d_quo_next[28:0], 133'd0} : {d_quo_next, 105'd0};
 			r_sign   <= s_p_f;
 			r_sticky <= (d_next != 53'd0);
-			e_win    <= ex - ez - 14'sd161;
-			lz_q     <= {7'd0, ~(f_sgl ? d_quo_next[28] : d_quo_next[56])};
+			lz_q     <= {7'd0, ~(f_c.sgl ? d_quo_next[28] : d_quo_next[56])};
 			rzero_q  <= 1'b0;
 		end
 	end
-
-	default: ;         // F_RSQ, F_SPEC: wait for the answer's registers (hand_fin)
-	endcase
-
-	if (fin_v & resp_ready) fin_v <= 1'b0;
-
-	// ---- the back ------------------------------------------------------------
-	case (state)
-	S_ADD: begin
-		r_q      <= r_next;
-		r_sign   <= r_next_sign;
-		r_sticky <= zst;
-		if (add_fast & (|add_win)) begin
-			lz_q    <= add_lz;
-			rzero_q <= 1'b0;
-			state   <= S_NORM;
-		end
-		else if (~eff_sub) begin
-			// an effective addition cannot cancel: the sum's leading one is
-			// at the larger term's top place or one above; count for the
-			// place above, and S_NORM shifts once more if that is zero
-			lz_q    <= add_lz_eff;
-			rzero_q <= 1'b0;
-			state   <= S_NORM;
-		end
-		else if (sub_z_big | sub_p_big) begin
-			lz_q    <= sub_lz;
-			rzero_q <= 1'b0;
-			state   <= S_NORM;
-		end
-		else state <= S_LZC;
+	if (lzc_q[0]) begin
+		lz_grp_q  <= lz_grp;
+		lz_bits_q <= lz_pad[175 - 16*lz_grp -: 16];
+		rzero_q   <= (r_q == 162'd0) & ~r_sticky;
+		lzc_q     <= 2'b10;
+	end
+	if (lzc_q[1]) begin
+		lz_q  <= {lz_grp_q, lz_fine};
+		lzc_q <= 2'b00;
 	end
 
-	S_LZC: begin
-		lz_q    <= lz_cnt;
-		rzero_q <= (r_q == 162'd0) & ~r_sticky;
-		state   <= S_NORM;
-	end
-
-	S_NORM: begin
+	// ---- R -------------------------------------------------------------------
+	if (~hold) begin
+		v_r      <= v_n;
+		r_c      <= n_c;
+		rr_sign  <= r_sign;
+		rr_zero  <= rzero_q;
 		w_q      <= norm[161:98];
 		w_sticky <= r_sticky | (n_fix ? st_w1 : st_w0);
-		tiny_q   <= ~int_q & tiny;
+		tiny_q   <= ~n_c.int_ & tiny;
 		den_q    <= 1'b0;
 		top_q    <= top;
 		tc_q     <= 5'd0;
-		if (int_q) begin
+		if (n_c.int_) begin
 			// integer: the units place goes to bit 0
 			l_q <= int_pos[13] ? 7'd0 : (int_pos > 14'sd65) ? 7'd65 : int_pos[6:0];
 		end
-		else if (tiny & ~ue) begin
+		else if (tiny & ~n_c.en[B_UE]) begin
 			// denormalise: round at the format's smallest place
 			den_q <= 1'b1;
-			if (sgl_q) l_q <= (under > 14'sd25) ? 7'd65 : (7'd40 + under[6:0]);
-			else       l_q <= (under > 14'sd54) ? 7'd65 : (7'd11 + under[6:0]);
+			if (n_c.sgl) l_q <= (under > 14'sd25) ? 7'd65 : (7'd40 + under[6:0]);
+			else         l_q <= (under > 14'sd54) ? 7'd65 : (7'd11 + under[6:0]);
 			tc_q  <= (under > 14'sd24) ? 5'd24 : under[4:0];
 		end
 		else begin
 			// an enabled underflow delivers the result with a biased exponent
-			l_q   <= sgl_q ? 7'd40 : 7'd11;
-			if (tiny) top_q <= top + (sgl_q ? 14'sd192 : 14'sd1536);
+			l_q   <= n_c.sgl ? 7'd40 : 7'd11;
+			if (tiny) top_q <= top + (n_c.sgl ? 14'sd192 : 14'sd1536);
 		end
 		// The rounding point fixed (a normal result, or an enabled
-		// underflow's): what S_SHIFT would find is a fixed slice of norm,
-		// so round next. Integers and denormals take S_SHIFT.
-		k_q   <= sgl_q ? {40'd0, norm[161:138]} : {11'd0, norm[161:109]};
-		rb_q  <= sgl_q ? norm[137] : norm[108];
+		// underflow's): what the shift would find is a fixed slice of norm,
+		// so round next. Integers and denormals are shifted first (shf_q).
+		k_q   <= n_c.sgl ? {40'd0, norm[161:138]} : {11'd0, norm[161:109]};
+		rb_q  <= n_c.sgl ? norm[137] : norm[108];
 		sk_q  <= r_sticky | (n_fix ? st_r1 : st_r0);
-		state <= (int_q | (tiny & ~ue)) ? S_SHIFT : S_ROUND;
+		shf_q <= v_n & ~n_c.sp & (n_c.int_ | (tiny & ~n_c.en[B_UE]));
 	end
-
-	S_SHIFT: begin
+	if (shf_q) begin
 		k_q   <= sh_x[128:65];
 		rb_q  <= sh_x[64];
 		sk_q  <= w_sticky | (|sh_x[63:0]);
-		state <= S_ROUND;
+		shf_q <= 1'b0;
 	end
 
-	S_ROUND: if (~fin_v) begin
+	// ---- the answer ----------------------------------------------------------
+	if (resp_ready) fin_v <= 1'b0;
+	if (~hold & v_r) begin
 		fin_v       <= 1'b1;
-		fin_fpscr   <= fpscr_q;
+		fin_own     <= r_c.own;
+		fin_en      <= r_c.en;
 		fin_compare <= 1'b0;
-		fin_result  <= rnd_result;
-		fin_set     <= rnd_set;
-		fin_fr      <= rnd_fr;
-		fin_fi      <= rnd_fi;
-		fin_fprf_we <= ~int_q;
-		fin_den     <= rnd_den;
-		state       <= S_IDLE;    // (or the next operation's, below)
+		fin_result  <= r_c.sp ? sp_out.result  : rnd_result;
+		fin_set     <= r_c.sp ? sp_out.set     : rnd_set;
+		fin_fprf_we <= r_c.sp ? sp_out.fprf_we : ~r_c.int_;
+		fin_fr      <= ~r_c.sp & rnd_fr;
+		fin_fi      <= ~r_c.sp & rnd_fi;
+		fin_den     <= ~r_c.sp & rnd_den;
+		if (r_c.sp) sp_r <= sp_r + 2'd1;
 	end
-
-	default: ;         // S_IDLE: the front's handoff sets the state
-	endcase
+	if (hand_cmp) begin
+		fin_v         <= 1'b1;
+		fin_own       <= 1'b1;
+		fin_compare   <= 1'b1;
+		fin_result    <= b_q;
+		fin_cmp_fpscr <= cmp_fpscr;
+		fin_cmp_set   <= cmp_set;
+		fin_cmp_cr    <= cmp_cc;
+	end
+	if (hand_sp) begin
+		fin_v       <= 1'b1;
+		fin_own     <= f_c.own;
+		fin_en      <= f_c.en;
+		fin_compare <= 1'b0;
+		fin_result  <= sp_result;
+		fin_set     <= sp_set;
+		fin_fprf_we <= sp_fprf_we;
+		fin_fr      <= 1'b0;
+		fin_fi      <= 1'b0;
+		fin_den     <= 1'b0;
+	end
+	if (hand_rsq) begin
+		fin_v       <= 1'b1;
+		fin_own     <= f_c.own;
+		fin_en      <= f_c.en;
+		fin_compare <= 1'b0;
+		fin_result  <= {1'b0, rsq_bexp, rsqrte_table({rsq_top[0], mz[51:48]}), 45'd0};
+		fin_set     <= 32'd0;
+		fin_fprf_we <= 1'b1;
+		fin_fr      <= 1'b0;
+		fin_fi      <= 1'b0;
+		fin_den     <= 1'b0;
+	end
 
 	// ---- the request ---------------------------------------------------------
-	if (start) begin
-		f_sgl   <= op_sgl;
-		f_int   <= op_int;
-		f_div   <= op_div;
-		f_rsq   <= op_rsq;
-		f_neg   <= op_neg;
-		f_rc    <= ictl.rc;
-		f_rn    <= (ictl.op == FPU_CTIWZ) ? 2'b01 : ifpscr[1:0];
-		f_fpscr <= ifpscr;
-		if (need_pre)    fstate <= F_PREA;
-		else if (op_div) fstate <= F_DIV0;
-		else if (op_rsq) fstate <= F_RSQ;
-		else if ((ictl.op == FPU_ADD) | (ictl.op == FPU_SUB)) fstate <= F_ALGN;
-		else             fstate <= F_MUL1;
+	// (its operands are taken whenever the front is free, so that the request,
+	// behind EX's stall, enables only the state)
+	if (front_ok) begin
+		a_q       <= a;
+		b_q       <= b;
+		c_q       <= c;
+		ka_q      <= cls_a;
+		kb_q      <= cls_b;
+		kc_q      <= cls_c;
+		ctl_q     <= ctl;
+		fpscr_i_q <= fpscr_in;
+		f_c       <= '{req_own, 1'b0, op_sgl, op_int, op_neg, (ictl.op == FPU_CTIWZ) ? 2'b01 : ifpscr[1:0], ifpscr[7:0]};
+		f_div     <= op_div;
+		f_rsq     <= op_rsq;
+		pre_phase <= 1'b0;
+		sp_check  <= start;
+		fstate    <= F_IDLE;
+		if (take & op_compare) fstate <= F_OPND;
+		if (start) begin
+			if (need_pre)    fstate <= F_PREA;
+			else if (op_div) fstate <= F_DIV0;
+			else if (op_rsq) fstate <= F_RSQ;
+			else if ((ictl.op == FPU_ADD) | (ictl.op == FPU_SUB)) fstate <= F_ALGN;
+			else             fstate <= F_MUL1;
+		end
 	end
-	// the operands into the first stage's registers: every idle cycle
-	// (the request, behind EX's stall, was the enable of these 190 flops)
-	if (start | ((OPERAND_REG == 0) & (fstate == F_IDLE))) begin
+	if (front_ok) begin
 		// x * y + z
 		mx <= a_m;  ex <= a_e;
 		ex_p56  <= a_e + 14'sd56;
@@ -1287,65 +1336,23 @@ always_ff @(posedge clk) begin
 		endcase
 	end
 
-	// ---- the handoff ---------------------------------------------------------
-	// (after the stages: it decides the states where both have a say)
-	sp_check <= start;
-	if (hand_now) fstate <= F_IDLE;
-	if (hand_back) begin
-		state   <= ((fstate == F_DIV) | (z_zero & ~p_zero)) ? S_NORM : S_ADD;
-		sgl_q   <= f_sgl;
-		int_q   <= f_int;
-		div_q   <= f_div;
-		rsq_q   <= f_rsq;
-		neg_q   <= f_neg;
-		rc_q    <= f_rc;
-		rn_q    <= f_rn;
-		fpscr_q <= f_fpscr;
-		s_p     <= s_p_f;
-		s_z     <= s_z_f;
-	end
-	if (hand_fin) begin
-		fin_v       <= 1'b1;
-		fin_fpscr   <= f_fpscr;
-		fin_compare <= hand_cmp;
-		fin_fr      <= 1'b0;
-		fin_fi      <= 1'b0;
-		fin_den     <= 1'b0;
-		if (hand_cmp) begin
-			fin_result    <= b_q;
-			fin_cmp_fpscr <= cmp_fpscr;
-			fin_cmp_set   <= cmp_set;
-			fin_cmp_cr    <= cmp_cc;
-		end
-		else if (hand_rsq) begin
-			fin_result  <= {1'b0, rsq_bexp, rsqrte_table({rsq_top[0], mz[51:48]}), 45'd0};
-			fin_set     <= 32'd0;
-			fin_fprf_we <= 1'b1;
-		end
-		// the stage begun is abandoned for a result that needs no arithmetic
-		else begin
-			fin_result  <= sp_result;
-			fin_set     <= sp_set;
-			fin_fprf_we <= sp_fprf_we;
-		end
-	end
-	else if (sp_check & sp_valid) fstate <= F_SPEC;   // ... when that is free
-
-	if (fstate == F_IDLE) pre_phase <= 1'b0;
 	// (the flush a cycle late, from a register: it comes from the pipeline's
 	// redirect, which was then in front of these state machines; the pipeline
 	// is empty in the cycle after a redirect, so the killed operation's one
 	// more cycle is not seen, and no request comes; the 66 MHz work, 2026-10-24)
 	flush_q <= flush & ~reset;
 	if (reset | flush_q) begin
-		state    <= S_IDLE;
 		fstate   <= F_IDLE;
 		sp_check <= 1'b0;
-		fin_v    <= 1'b0;
+		spx_v    <= 1'b0;
+		sp_w     <= 2'd0;
+		sp_r     <= 2'd0;
+		{v_m, v_a, v_n, v_r, fin_v} <= 5'd0;
+		lzc_q    <= 2'd0;
+		shf_q    <= 1'b0;
 	end
 end
 
-assign req_ready  = (fstate == F_IDLE) & (~op_simple | fin_free);
 assign req_simple = op_simple & ~op_compare;
 assign resp_back  = fin_v;
 
@@ -1353,13 +1360,13 @@ assign resp_back  = fin_v;
 // An enabled invalid operation or zero divide leaves the target register and
 // the result class alone.
 wire done_vx       = |(fin_set & VX_ALL);
-wire done_suppress = (done_vx & fin_fpscr[B_VE]) | (fin_set[B_ZX] & fin_fpscr[B_ZE]);
-wire [31:0] done_fpscr = fpscr_update(fin_fpscr, fin_set, 1'b1,
+wire done_suppress = (done_vx & fin_en[B_VE]) | (fin_set[B_ZX] & fin_en[B_ZE]);
+wire [31:0] done_fpscr = fpscr_update({fpscr_in[31:8], fin_en}, fin_set, 1'b1,
                                       fin_fr & ~done_suppress, fin_fi & ~done_suppress,
                                       fin_fprf_we & ~done_suppress, fprf_of(fin_result, fin_den));
 
 always_comb begin
-	// the FPSCR effects on their own (what fpscr_out applies to fin_fpscr),
+	// the FPSCR effects on their own (what fpscr_out applies to the FPSCR),
 	// for a requester committing the answer against a later FPSCR
 	set_out     = 32'd0;
 	fr_out      = 1'b0;

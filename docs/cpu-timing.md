@@ -19,5 +19,5 @@ From the MPC603e User's Manual (`RetroDocs/apple/Motorola/MPC603EUM.pdf`, tables
 | Integer divide | 20 in this 603e manual (the 603 is usually given as 37) | 7 to 23 |
 | fdiv / fdivs | 33 / 18 | 33 / 19 |
 | fmr, fneg, fabs, fsel | 3, one a cycle | 2, one every 2 |
-| fadd, fmuls, fmadds | 3, one a cycle | about 7, one every 3 to 4 |
+| fadd, fmul, fmadd | 3 (double multiplies 4), one a cycle (double multiplies one every 2) | 6, one a cycle |
 

@@ -1460,14 +1460,14 @@ function automatic logic completion_fmatch(input logic [4:0] fr, input logic bef
 			completion_fmatch = 1'b1;
 endfunction
 // who the unit's next answers are for (fo_*: EX, or a queue slot)
-logic [3:0]  fo_ex;                      // the order of the unit's requests: 1 EX's, 0 a slot's
-logic [2:0]  fo_slot [4];
-logic [1:0]  fo_head, fo_tail;
-logic [2:0]  fo_count;
+logic [7:0]  fo_ex;                      // the order of the unit's requests: 1 EX's, 0 a slot's
+logic [2:0]  fo_slot [8];
+logic [2:0]  fo_head, fo_tail;
+logic [3:0]  fo_count;
 logic        fpu_resp;                   // the unit's answer, and whom it goes to
 // (an answer with nothing in the order FIFO is a move's or select's, given
 // in its request's cycle, which the FIFO never sees: EX's)
-wire         fo_for_ex  = (fo_count == 3'd0) | fo_ex[fo_head];
+wire         fo_for_ex  = (fo_count == 4'd0) | fo_ex[fo_head];
 wire         fpu_resp_ex = fpu_resp & fo_for_ex;
 // (the queue's answer from the unit's state alone: a simple operation's answer,
 // behind EX's stall through its request, was in front of the queue's live pop
@@ -2097,25 +2097,25 @@ always_ff @(posedge clk) begin
 	if (fpu_take) begin
 		fo_ex[fo_tail]   <= ~completion_push_ex;
 		fo_slot[fo_tail] <= completion_tail;
-		fo_tail <= fo_tail + 2'd1;
+		fo_tail <= fo_tail + 3'd1;
 	end
-	if (fpu_resp & fpu_resp_ready & (fo_count != 3'd0)) fo_head <= fo_head + 2'd1;
-	case ({fpu_take, fpu_resp & fpu_resp_ready & (fo_count != 3'd0)})
-		2'b10: fo_count <= fo_count + 3'd1;
-		2'b01: fo_count <= fo_count - 3'd1;
+	if (fpu_resp & fpu_resp_ready & (fo_count != 4'd0)) fo_head <= fo_head + 3'd1;
+	case ({fpu_take, fpu_resp & fpu_resp_ready & (fo_count != 4'd0)})
+		2'b10: fo_count <= fo_count + 4'd1;
+		2'b01: fo_count <= fo_count - 4'd1;
 		default: ;
 	endcase
 	if (fpu_flush | reset) begin
-		fo_head  <= 2'd0;
-		fo_tail  <= 2'd0;
-		fo_count <= 3'd0;
+		fo_head  <= 3'd0;
+		fo_tail  <= 3'd0;
+		fo_count <= 4'd0;
 	end
 end
 /* synthesis translate_off */
 always_ff @(posedge clk) begin
-	if (~reset & ~fpu_flush_q & fpu_resp & (fo_count == 3'd0) & ~(ex_valid & is_fpu & fpu_req_simple & (x_pre | ex_fpu_req)))
+	if (~reset & ~fpu_flush_q & fpu_resp & (fo_count == 4'd0) & ~(ex_valid & is_fpu & fpu_req_simple & (x_pre | ex_fpu_req)))
 		$fatal(1, "the FPU answers with no request outstanding");
-	if (~reset & fpu_take & (fo_count == 3'd4)) $fatal(1, "more FPU requests outstanding than the order FIFO holds");
+	if (~reset & fpu_take & (fo_count == 4'd8)) $fatal(1, "more FPU requests outstanding than the order FIFO holds");
 	if (~reset & completion_push_ex & completion_push_alu) $fatal(1, "EX's FP operation pushed with an admission from ID");
 	if (~reset & completion_push_ex & (completion_latest_younger != 8'd0)) $fatal(1, "EX's FP operation pushed behind younger entries");
 end
@@ -2164,6 +2164,7 @@ DSPPC603_fpu #(.OPERAND_REG (FPU_OPERAND_REG)) fpu
 	.no_early   (fp_trap_on),
 	.req_valid  (fpu_req),
 	.req_ready  (fpu_ready),
+	.req_own    (~completion_push_ex),
 	.req_simple (fpu_req_simple),
 	.ctl        (ex_dec.fc),
 	.a          (fop_a),
