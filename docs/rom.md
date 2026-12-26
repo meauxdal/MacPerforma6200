@@ -11,14 +11,18 @@ on first use. A clean build took about 29 seconds locally.
 ```sh
 bash verilator/reset.sh
 bash verilator/reset.sh "/path/to/6200.ROM"
+bash verilator/reset.sh "/path/to/6200.ROM" --through-delay
 ```
 
-The first command tests the bridge and executes a synthetic PPC program.
-The second adds the real ROM. Build output, synthetic events and the
-optional firmware trace are in `~/.cache/mac6200/reset/`. The firmware
-log retains initial events, device probes, overlay changes and the last
-64 events. Compare two cold resets in memory, with a ceiling of 1,024
-retirements or 100,000 cycles per reset. Unexpected stops fail.
+The first command tests both bus interfaces and a synthetic PPC program.
+The second adds the fast ROM test (1,024 instructions or 100,000 cycles).
+The third runs the firmware delay loop without skipping reads (180,000
+instructions or 8.6 million cycles per reset, 90 seconds for both resets).
+It took 48 seconds locally with cached binaries. Both firmware tests
+compare two cold resets and fail on unexpected stops. Logs under
+`~/.cache/mac6200/reset/` include `firmware.log` for the fast run and
+`handshake.log` for the longer run. They retain initial events, early
+device probes, overlay changes, delay counts and the last 64 events.
 
 ### Observed on the pinned donor
 
@@ -32,9 +36,16 @@ retirements or 100,000 cycles per reset. Unexpected stops fail.
   the model ID read after 87 retirements. With the provisional ID and
   Capella controls it released the overlay and reached the sound version
   probe after 132. With sound identification enabled, the store at
-  `40304728` issued a byte write of `20` to `50F01E00`. The bench stopped
-  there twice after 154 retirements, with identical traces. Posted writes
-  can reach the bridge after the issuing instruction retires.
+  `40304728` issued a byte write of `20` to `50F01E00`. The bench checks
+  both the retired store and the later VIA1 output latch update.
+* After ten VIA1 writes the ROM read `FF` from VIA2 at `50F03E00`.
+  The fast test stops after 225 instructions with VIA1 port B reading
+  `F8` at PC `40304E98`.
+* The long test counts 84,992 reads in the first delay loop. The ROM
+  subsequently writes `E8` to `50F00000` and reads it back at PC
+  `40304998` after 176,895 instructions. PB4 (TACK) is low and PB3
+  (TREQ) remains pulled high in the test wrapper. This verifies the
+  host output only. No Cuda reply or CPU interrupt is simulated.
 
 ### Simulation assumptions
 
@@ -51,7 +62,7 @@ independently of firmware. The ROM has yet to test these arrays.
 [MAME's IOSB decode](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/iosb.cpp)
 maps the sound and VIA1 accesses. The [PrimeTime III ASC model](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/devices/sound/asc.cpp)
 supplies version `BB` and a provisional volume of `EE`. Only these two
-audio registers are modeled. The VIA1 write is deliberately unhandled.
+audio registers are modeled. See [VIA assumptions](board.md#via-integration).
 
 ## Identify the local image
 

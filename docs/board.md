@@ -8,7 +8,26 @@ Target the **PrimeTime III (343S1189), 16-bit audio** board. [MAME's Cordyceps d
 
 Keep **75 MHz** as the FPGA timing target. For comparison, MAME derives a 37.4272 MHz bus from 31.3344 MHz × 43/36, doubles it to 74.8544 MHz for the CPU, and uses a 15.6672 MHz ATA timing reference. Its SCSI formula gives about 19.956 MHz, while Apple lists 18.75 MHz. Start with configurable enables based on the MAME model and compare both SCSI settings against transfer and interrupt traces. Treat MAME's per-region waits as simulation hypotheses, not verified physical measurements.
 
-## First integration boundary
+## VIA integration
+
+[PrimeTime RTL](../rtl/machine/primetime.sv) decodes byte accesses in
+`50000000–50001FFF` and `50002000–50003FFF`, mirrored across bits 23–18.
+Bits 12–9 select the register. Multi-byte requests fail without issuing a
+strobe. The [VIA1 donor](https://github.com/meauxdal/MacLC475_MiSTer/blob/874381825054336cb5a2948c8ffce90cdebc2c3c/rtl/via6522.sv)
+is Gideon Zweijtzer's GPL 3.0 implementation. The simulation runner checks
+its Git blob ID and keeps the file outside this repository. A fractional
+enable produces a 783.36 kHz E clock at 75 MHz. The falling edge samples
+the request once and the following cycle returns registered data.
+
+The second window follows the [Quadra pseudo-VIA register layout](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/devices/machine/pseudovia.cpp)
+and [PrimeTime wiring](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/iosb.cpp).
+It responds independently of E. The bench checks the volume-down reset
+latch, interrupt enable masks, simultaneous slot and SCSI events, and a
+sound edge concurrent with flag clearing. Exact device timing and IRQ
+delivery to the CPU remain open. The reset wrapper holds VIA1 inputs
+at PA=`80`, PB=`08`, handshake pins high, and VIA2 sources idle.
+
+## Transaction boundary
 
 Model transactions before pin timing. The 603 side has a 64-bit data bus, 4 MB ROM and 256 KB L2. Capella bridges to a 32-bit 68040 bus. F108 controls RAM and includes **IDE**, SCC and SCSI. Plan for PrimeTime III to handle I/O sizing and byte steering, including longword accumulation for SCSI. Keep IDE in the F108 design even if an external SCSI disk boots first.
 
@@ -23,7 +42,7 @@ Paths below are relative to `rtl/` in the local **MacLC475_MiSTer** checkout at 
 | Subsystem | Candidate and gap | First acceptance check |
 | --- | --- | --- |
 | Capella and F108 RAM | New bridge and decode. Apple identifies LC 630 memory logic. LC475 MEMCjr register behavior remains unverified for this board. | Replay ROM bank sizing, check alias boundaries and read back distinct patterns. |
-| PrimeTime III | Adapt `via6522.sv` and inspect `iosb.sv` for VIA2 interrupt handling. Derive a new interrupt map. | Mask, trigger, enable and acknowledge timers and VBL. Check simultaneous pending sources and retriggering. |
+| PrimeTime III | VIA1 and pseudo-VIA registers integrated. Route interrupts through Capella next. | Mask, trigger, enable and acknowledge timers and VBL. Check simultaneous pending sources and retriggering. |
 | Cuda and ADB | `cuda/`, `adb_device.sv`. Confirm firmware revision, clock enables, PRAM persistence and I²C support. The donor expects a local firmware file. | Complete a VIA handshake, read RTC, retain a PRAM byte across reset and deliver keyboard and mouse events. |
 | F108 SCSI | `ncr53c96.sv` models controller and targets. Validate PrimeTime III packing and controller timing. | Replay ROM selection and transfer sequences. Check FIFO order, residual count and IRQ clear, then read a known sector. |
 | F108 IDE and serial | Identify an ATA PIO donor. LC475 uses `se30_scc.v` and `se30_scc_chan.v`. Apple specifies an 8 MHz SCC PCLK. | Verify absent disk detection, IDENTIFY, sector byte order, SCC register selection and idle polling. |

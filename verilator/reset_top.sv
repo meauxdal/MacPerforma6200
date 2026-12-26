@@ -7,6 +7,9 @@ module reset_top (
     output logic [31:0] bus_addr, bus_wdata,
     output logic [3:0] bus_be,
     output logic fault, overlay,
+    output logic via_selected, via_ready, via_error,
+    output logic [31:0] via_rdata,
+    output logic [7:0] via_pa,
     output logic [31:2] mem_addr,
     output logic [3:0] mem_be,
     output logic mem_we, mem_line,
@@ -38,10 +41,21 @@ module reset_top (
     assign srr1 = cpu.srr1;
     assign msr = cpu.msr;
 
+    primetime io (
+        .clk, .reset, .bus_valid, .bus_we, .bus_addr, .bus_be, .bus_wdata,
+        .selected(via_selected), .ready(via_ready), .error(via_error), .rdata(via_rdata),
+        .pa_in(8'h80), .pb_in(8'h08), .ca1(1'b1), .ca2(1'b1), .cb1(1'b1), .cb2(1'b1),
+        .pa_out(via_pa), .pb_out(), .irq(),
+        .slots_n(8'hff), .buttons(8'h00), .scsi_irq(1'b0), .scsi_drq(1'b0),
+        .sound_irq(1'b0), .irq2()
+    );
+
     capella bridge (
         .clk, .reset, .mem_req, .mem_we, .mem_line, .mem_addr, .mem_be,
         .mem_wdata, .mem_ack, .mem_rdata, .fault, .overlay,
         .bus_valid, .bus_we, .bus_addr, .bus_be, .bus_wdata, .bus_rom, .bus_ram,
-        .bus_line, .bus_ready, .bus_rdata, .bus_error
+        .bus_line, .bus_ready(via_selected ? via_ready : bus_ready),
+        .bus_rdata(via_selected ? via_rdata : bus_rdata),
+        .bus_error(via_selected ? via_error : bus_error)
     );
 endmodule

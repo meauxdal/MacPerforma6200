@@ -49,13 +49,15 @@ struct Run {
     }
 };
 
-static Run simulate(const Words &rom, bool synthetic) {
+static Run simulate(const Words &rom, bool synthetic, bool through_delay) {
     Vreset_top t;
     Run r;
     Words ram(8u << 18);
     Diagnostics diag;
     unsigned stores = 0;
-    bool via_probe = false;
+    bool via_store = false, via_probe = false;
+    unsigned via_wait = 0, via1_writes = 0, delay_reads = 0;
+    bool via2_probe = false, in_delay = false, delay_done = false, tack = false;
     t.bus_ready = t.bus_error = t.tb_tick = 0;
     t.bus_rdata = 0;
     t.reset = 1;
@@ -64,7 +66,7 @@ static Run simulate(const Words &rom, bool synthetic) {
         t.clk = 1; t.eval();
     }
     t.reset = 0;
-    for (unsigned c = 0; c < 100000; ++c) {
+    for (unsigned c = 0; c < (through_delay ? 8600000u : 100000u); ++c) {
         t.clk = 0;
         t.tb_tick = (c % 8 == 7); // provisional bus/4
         t.bus_ready = t.bus_error = 0;
@@ -74,19 +76,42 @@ static Run simulate(const Words &rom, bool synthetic) {
         if (t.bus_valid) {
             const unsigned index = addr >> 2;
             t.bus_ready = c % 3 != 0;
-            if (t.bus_rom) t.bus_rdata = rom[index & (rom_words - 1)];
+            if (t.via_selected) {
+                t.bus_ready = t.via_ready;
+                t.bus_rdata = t.via_rdata;
+                t.bus_error = t.via_error;
+                if (!t.bus_ready) ++via_wait;
+                else if (!via_probe) {
+                    via_probe = via_store && !overlay && via_wait && addr == 0x50f01e00 &&
+                                t.bus_we && t.bus_be == 8 && (t.bus_wdata >> 24) == 0x20 &&
+                                !t.via_error && t.via_pa == 0x20;
+                    if (!via_probe) {
+                        r.stop = "unexpected first VIA1 access";
+                        break;
+                    }
+                }
+                if (t.bus_ready && !t.bus_error) {
+                    if (!(addr & 0x2000) && t.bus_we) ++via1_writes;
+                    if (addr == 0x50f03e00 && !t.bus_we && !via2_probe)
+                        via2_probe = via_probe && via1_writes == 10 && t.bus_rdata == 0xffffffff;
+                    if (in_delay && addr == 0x50f00000 && !t.bus_we) ++delay_reads;
+                    if (delay_done && addr == 0x50f00000 && t.bus_we && t.bus_be == 8 &&
+                        (t.bus_wdata >> 24) == 0xe8) tack = true;
+                }
+            }
+            else if (t.bus_rom) t.bus_rdata = rom[index & (rom_words - 1)];
             else if (t.bus_ram) t.bus_rdata = ram.at(index);
             else if (t.bus_ready) {
-                via_probe = addr == 0x50f01e00 && t.bus_we && t.bus_be == 8 &&
-                            (t.bus_wdata >> 24) == 0x20;
                 t.bus_error = !diag.access(addr, t.bus_we, t.bus_be, t.bus_wdata, t.bus_rdata);
             }
             else t.bus_rdata = 0;
             t.eval();
-            r.log(c, "%s %c addr=%08x be=%x data=%08x line=%u ready=%u error=%u",
-                  t.bus_rom ? "ROM" : t.bus_ram ? "RAM" : "device", t.bus_we ? 'W' : 'R',
-                  addr, unsigned(t.bus_be), t.bus_we ? t.bus_wdata : t.bus_rdata,
-                  unsigned(t.bus_line), unsigned(t.bus_ready), unsigned(t.bus_error));
+            if (!t.via_selected || t.bus_ready) {
+                r.log(c, "%s %c addr=%08x be=%x data=%08x line=%u ready=%u error=%u",
+                      t.bus_rom ? "ROM" : t.bus_ram ? "RAM" : "device", t.bus_we ? 'W' : 'R',
+                      addr, unsigned(t.bus_be), t.bus_we ? t.bus_wdata : t.bus_rdata,
+                      unsigned(t.bus_line), unsigned(t.bus_ready), unsigned(t.bus_error));
+            }
             if (t.bus_ready && t.bus_ram && t.bus_we) {
                 ++stores;
                 for (unsigned b = 0; b < 4; ++b) {
@@ -107,12 +132,17 @@ static Run simulate(const Words &rom, bool synthetic) {
             r.log(c, "fault addr=%08x we=%u be=%x line=%u", t.mem_addr << 2,
                   unsigned(t.mem_we), unsigned(t.mem_be), unsigned(t.mem_line));
             r.stop = "unsupported transaction";
-            r.ok = !synthetic && !t.overlay && via_probe && r.retired == 154;
-            if (r.ok) r.stop = "VIA1 write";
             break;
         }
         if (!t.trace_valid || !t.trace_last) continue;
         r.log(c, "retire pc=%08x insn=%08x", t.trace_pc, t.trace_insn);
+        if (t.trace_pc == 0x40304728 && t.trace_insn == 0x98681e00) via_store = true;
+        if (t.trace_pc == 0x40304e94) in_delay = true;
+        if (in_delay && t.trace_pc == 0x40304ea0) {
+            in_delay = false;
+            delay_done = delay_reads == 83 * 1024;
+            r.log(c, "delay reads=%u via2=%u", delay_reads, unsigned(via2_probe));
+        }
         // The real reset vector branches over one word. Check the first
         // four retired instructions independently against image offsets.
         const unsigned offset = r.retired + (!synthetic && r.retired != 0);
@@ -133,7 +163,19 @@ static Run simulate(const Words &rom, bool synthetic) {
             r.stop = "RAM readback";
             break;
         }
-        if (r.retired >= 1024) {
+        if (!synthetic && !through_delay && t.trace_pc == 0x40304e98) {
+            r.stop = "VIA initialization";
+            r.ok = via2_probe && delay_reads == 1 && t.trace_reg_we &&
+                   t.trace_reg_idx == 6 && t.trace_reg_val == 0xf8;
+            break;
+        }
+        if (through_delay && t.trace_pc == 0x40304998) {
+            r.stop = "Cuda TACK low";
+            r.ok = via2_probe && delay_done && tack && t.trace_reg_we &&
+                   t.trace_reg_idx == 5 && t.trace_reg_val == 0xe8;
+            break;
+        }
+        if (r.retired >= (through_delay ? 180000u : 1024u)) {
             r.stop = "retirement limit";
             break;
         }
@@ -145,6 +187,7 @@ static Run simulate(const Words &rom, bool synthetic) {
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
     const bool synthetic = argc == 1;
+    const bool through_delay = argc == 3 && std::string(argv[2]) == "--through-delay";
     Words rom(rom_words);
     if (synthetic) {
         if (!diagnostics_test()) {
@@ -163,7 +206,7 @@ int main(int argc, char **argv) {
     } else {
         std::ifstream input(argv[1], std::ios::binary);
         std::vector<unsigned char> bytes(rom_words * 4);
-        if (argc != 2 || !input.read(reinterpret_cast<char *>(bytes.data()), bytes.size()) ||
+        if ((argc != 2 && !through_delay) || !input.read(reinterpret_cast<char *>(bytes.data()), bytes.size()) ||
             input.peek() != EOF) {
             std::fprintf(stderr, "Expected one 4 MiB ROM image\n");
             return 2;
@@ -171,11 +214,12 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < bytes.size(); ++i)
             rom[i / 4] = (rom[i / 4] << 8) | bytes[i];
     }
-    const Run a = simulate(rom, synthetic), b = simulate(rom, synthetic);
+    const Run a = simulate(rom, synthetic, through_delay), b = simulate(rom, synthetic, through_delay);
     bool same = a.events == b.events && a.stop == b.stop && a.retired == b.retired;
     for (size_t i = 0; i < a.events.size(); ++i)
-        if (i < 16 || i + 64 >= a.events.size() || a.events[i].find(" device ") != std::string::npos ||
-            a.events[i].find(" overlay=") != std::string::npos)
+        if (i < 16 || i + 64 >= a.events.size() ||
+            (i < 2500 && a.events[i].find(" device ") != std::string::npos) ||
+            a.events[i].find(" delay ") != std::string::npos || a.events[i].find(" overlay=") != std::string::npos)
             std::puts(a.events[i].c_str());
     std::printf("%s stop=%s retired=%u repeat=%s\n", synthetic ? "synthetic" : "firmware",
                 a.stop.c_str(), a.retired, same ? "identical" : "different");
