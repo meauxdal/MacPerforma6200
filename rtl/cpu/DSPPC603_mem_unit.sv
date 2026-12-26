@@ -34,6 +34,9 @@
 //============================================================================
 
 module DSPPC603_mem_unit
+#(
+	parameter int WAYS = 2       // the data cache's
+)
 (
 	input  logic        clk,
 	input  logic        reset,
@@ -54,10 +57,12 @@ module DSPPC603_mem_unit
 	output logic        final_q,           // the access under way has had its last grant
 
 	output logic        resp_valid,
+	output logic        resp_hit, resp_miss, // resp_valid if the cache's lookup hits (dbus_hit), if it misses
 	output logic        resp_fault,
 	output logic [63:0] rdata,       // value loaded (low word unless 8 bytes)
 	output logic        rden,        // ... a word that is a denormal single (lfs: an aligned word, the cache's as it is)
 
+	output logic        dbus_req_dir, dbus_req_held, // dbus_req: this cycle's request passed through, or a descriptor's
 	output logic        dbus_req,
 	output logic        dbus_we,
 	output DSPPC603_pkg::ck_t dbus_kind,
@@ -72,6 +77,10 @@ module DSPPC603_mem_unit
 	input  logic        dbus_gnt,
 	input  logic        dbus_sure,   // while answering (S_RSP0): the access is wide and the cache will answer it wide
 	input  logic        dbus_unc_load, // ... : it is an uncached load, whose bus may end it in an error: not passed
+	// the cache's answer before its choice of the way (see its ports)
+	input  logic        dbus_hit, dbus_rv_hit, dbus_rv_miss, dbus_rwide_hit,
+	input  logic [WAYS-1:0]       dbus_way_sel,
+	input  logic [WAYS-1:0][31:0] dbus_way_data, dbus_way_next,
 	input  logic        dbus_rvalid,
 	input  logic        dbus_fault,
 	input  logic [31:0] dbus_rdata,
@@ -134,7 +143,9 @@ wire       two_words = cp ? two_words1 : two_words0;
 // A two-word fallback returns to S_REQ0 before accepting the next access.
 wire second = (state == S_REQ1) | (state == S_RSP1);
 wire saved = second | (state == S_HOLD0);
-wire first_slot = ~qv & ((state == S_REQ0) | ((state == S_RSP0) & resp_valid));
+// (behind an access under way: its last word's answer, which a grant implies,
+// the cache taking a request then only as it answers; checked below)
+wire first_slot = ~qv & ((state == S_REQ0) | ((state == S_RSP0) & (~two_words | dbus_sure)));
 wire [31:0] bus_ea = saved ? c.addr : addr;
 wire [3:0] bus_nbytes = saved ? c.nbytes : nbytes;
 wire [2:0] bus_n = bus_nbytes[2:0];
@@ -177,7 +188,9 @@ wire [7:0]  bewin = bus_nbytes[3] ? 8'hFF : (ones >> bus_ea[1:0]);
 assign req_ready  = ~qv;
 assign pending_ungranted = (state == S_HOLD0);
 assign final_q    = (((state == S_RSP0) & (~two_words | dbus_sure)) | (state == S_RSP1)) & ~dbus_unc_load;
-assign dbus_req   = ~reset & ((req_valid & first_slot) | (state == S_HOLD0) | (state == S_REQ1));
+assign dbus_req_dir  = ~reset & req_valid & first_slot;
+assign dbus_req_held = ~reset & ((state == S_HOLD0) | (state == S_REQ1));
+assign dbus_req   = dbus_req_dir | dbus_req_held;
 assign dbus_we    = saved ? c.we : we;
 assign dbus_kind  = saved ? c.kind : kind;
 assign dbus_addr  = second ? c.next_word : saved ? c.addr[31:2] : addr[31:2];
@@ -199,8 +212,13 @@ assign dbus_wide = ~second & ~bus_touch & (bus_ea[4:2] != 3'd7) &
 assign dbus_wdata_next = wwin[31:0];
 
 // ---- load: bytes to register value ------------------------------------------
-wire [63:0] rwin   = (state == S_RSP1) ? {word0_q, dbus_rdata} :
-                    {dbus_rdata, dbus_rwide ? dbus_rdata_next : 32'd0};
+// (each way's word placed on its own, the tag compare's choice of the way
+// last: it was in front of the placement; 75 MHz)
+logic [WAYS-1:0][63:0] rwin;
+always_comb
+	for (int w = 0; w < WAYS; w++)
+		rwin[w] = (state == S_RSP1) ? {word0_q, dbus_way_data[w]} :
+		          {dbus_way_data[w], dbus_rwide_hit ? dbus_way_next[w] : 32'd0};
 // Decode byte placement when the descriptor is accepted. The returning
 // word then traverses one byte selection, without offset shifting followed
 // by size masking, reversal and justification muxes on the load-data path.
@@ -233,23 +251,42 @@ function automatic logic [3:0][7:0] load_select(
 	end
 endfunction
 
-logic sign_bit;
-logic [31:0] lword;
-always_comb begin
+function automatic logic [63:0] load_place(input logic [63:0] win);
+	logic        sign_bit;
+	logic [31:0] lword;
 	sign_bit = 1'b0;
-	for (int j = 0; j < 8; j++) sign_bit |= c.sign_select[j] & rwin[63 - 8*j];
+	for (int j = 0; j < 8; j++) sign_bit |= c.sign_select[j] & win[63 - 8*j];
 	lword = '0;
 	for (int k = 0; k < 4; k++) begin
 		for (int j = 0; j < 8; j++)
-			lword[31 - 8*k -: 8] |= {8{c.load_select[k][j]}} & rwin[63 - 8*j -: 8];
+			lword[31 - 8*k -: 8] |= {8{c.load_select[k][j]}} & win[63 - 8*j -: 8];
 		lword[31 - 8*k -: 8] |= {8{c.load_sext[k] & sign_bit}};
 	end
+	load_place = dword ? win : {32'd0, lword};
+endfunction
+logic [WAYS-1:0][63:0] placed;
+always_comb begin
+	rdata = '0;
+	rden  = 1'b0;
+	for (int w = 0; w < WAYS; w++) begin
+		placed[w] = load_place(rwin[w]);
+		rdata |= placed[w] & {64{dbus_way_sel[w]}};
+		rden  |= dbus_way_sel[w] & (dbus_way_data[w][30:23] == 8'd0) & (dbus_way_data[w][22:0] != 23'd0);
+	end
 end
-
-assign rdata      = dword ? rwin : {32'd0, lword};
-assign rden       = (dbus_rdata[30:23] == 8'd0) & (dbus_rdata[22:0] != 23'd0);
 assign resp_fault = dbus_rvalid & dbus_fault;
-assign resp_valid = dbus_rvalid & (dbus_fault | ((state == S_RSP0) & (~two_words | dbus_rwide)) | (state == S_RSP1));
+assign resp_hit   = dbus_rv_hit  & (dbus_fault | ((state == S_RSP0) & (~two_words | dbus_rwide_hit)) | (state == S_RSP1));
+assign resp_miss  = dbus_rv_miss & (dbus_fault | ((state == S_RSP0) & ~two_words) | (state == S_RSP1));
+assign resp_valid = dbus_hit ? resp_hit : resp_miss;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset) begin
+		if (resp_valid != (dbus_rvalid & (dbus_fault | ((state == S_RSP0) & (~two_words | dbus_rwide)) | (state == S_RSP1))))
+			$fatal(1, "the memory unit's answer from its halves differs");
+		if (dbus_req_dir & dbus_gnt & (state == S_RSP0) & ~resp_valid)
+			$fatal(1, "a request was granted behind an access that has not answered");
+	end
+/* synthesis translate_on */
 
 // the request accepted now goes to the descriptor not under way, or to
 // cp itself while idle

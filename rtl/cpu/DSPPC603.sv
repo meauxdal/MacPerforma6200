@@ -3103,6 +3103,11 @@ end
 //  MEM
 // ============================================================================
 logic        mu_resp;
+logic        mu_resp_hit, mu_resp_miss;
+logic        mu_req_dir, mu_req_held, mu_rv_hit, mu_rv_miss;
+logic        dc_hit, dc_rv_hit, dc_rv_miss, dc_rwide_hit;    // the data cache's answer before the choice of the way
+logic [CACHE_WAYS-1:0]       dc_way_sel;
+logic [CACHE_WAYS-1:0][31:0] dc_way_data, dc_way_next;
 logic        mu_fault;
 logic        mu_falign;     // ... and it is an alignment exception, not a DSI
 logic [63:0] mu_rdata;
@@ -3118,7 +3123,7 @@ wire [2:0] le_data = ~le_on | (ex_dec.cop != CK_WORD) ? 3'b000 :
 logic        mu_direct;      // the memory unit passes EX's effective address straight through
 logic [29:0] mu_addr_held;   // ... and its address otherwise, from its registers
 
-DSPPC603_mem_unit mem_unit
+DSPPC603_mem_unit #(.WAYS (CACHE_WAYS)) mem_unit
 (
 	.clk         (clk),
 	.reset       (reset | mem_irq),
@@ -3137,9 +3142,13 @@ DSPPC603_mem_unit mem_unit
 	.conv        (ex_wconv),
 	.wconv       (ex_wconv_word),
 	.resp_valid  (mu_resp),
+	.resp_hit    (mu_resp_hit),
+	.resp_miss   (mu_resp_miss),
 	.resp_fault  (mu_fault),
 	.rdata       (mu_rdata),
 	.rden        (mu_rden),
+	.dbus_req_dir (mu_req_dir),
+	.dbus_req_held (mu_req_held),
 	.dbus_req    (mu_req),
 	.dbus_we     (mu_we),
 	.dbus_kind   (mu_kind),
@@ -3154,6 +3163,13 @@ DSPPC603_mem_unit mem_unit
 	.dbus_gnt    (mu_gnt),
 	.dbus_sure   (dc_wide_sure),
 	.dbus_unc_load (dc_unc_load),
+	.dbus_hit    (dc_hit),
+	.dbus_rv_hit (mu_rv_hit),
+	.dbus_rv_miss (mu_rv_miss),
+	.dbus_rwide_hit (dc_rwide_hit),
+	.dbus_way_sel (dc_way_sel),
+	.dbus_way_data (dc_way_data),
+	.dbus_way_next (dc_way_next),
 	.dbus_rvalid (mu_rvalid),
 	.dbus_fault  (mu_bfault),
 	.dbus_rdata  (mu_bus_rdata),
@@ -3161,7 +3177,13 @@ DSPPC603_mem_unit mem_unit
 	.dbus_rdata_next (mu_rdata_next)
 );
 
-assign mu_valid = ex_valid & ex_done & mem_room & ex_order_ready & ~mem_fault & ~ex_abort & ex_mem_access;
+// (an access is of no unit: done when it is not stalled)
+assign mu_valid = ex_valid & ex_mem_access & ~ex_stall & ~ex_abort & mem_room & ex_order_ready & ~mem_fault;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid & ex_mem_access & ~ex_abort & (ex_done == ex_stall))
+		$fatal(1, "a memory access waits for something besides its stall");
+/* synthesis translate_on */
 assign mu_accept = mu_valid & mu_ready;
 // Before its first grant, a saved descriptor has no memory side effect.
 // Preserve the old interrupt boundary while decoupling EX admission from
@@ -3171,7 +3193,10 @@ assign mu_accept = mu_valid & mu_ready;
 // access in the older slot has had its last grant: it is not interrupted
 // and cannot fault.
 assign mem_irq = ~mo_valid & mem_valid & mem_first & mu_pending & msr[MSR_EE] & (irq_in | dec_pending);
-assign mem_leave = mo_valid ? mu_resp : mem_valid & (~mem_mem | mu_resp | mem_irq);
+// (found for a hit and for a miss, the tag compare then only choosing)
+wire mem_leave_hit  = mo_valid ? mu_resp_hit  : mem_valid & (~mem_mem | mu_resp_hit  | mem_irq);
+wire mem_leave_miss = mo_valid ? mu_resp_miss : mem_valid & (~mem_mem | mu_resp_miss | mem_irq);
+assign mem_leave = dc_hit ? mem_leave_hit : mem_leave_miss;
 // (the memory unit answers with every fault, and the MMU's fault is its
 // state, a register: mu_resp & mu_fault is mu_bfault, written so, without
 // the cache's hit in front of every user of mem_fault)
@@ -3212,7 +3237,10 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.ibus_rerr   (ib_rerr),
 	.d_pre       (ex_leave & ~ex_abort & (ex_dec.mem_rd | ex_dec.mem_wr)),
 	.d_ea_next   (ex_ea),
-	.d_req       (mu_req),
+	.d_req_dir   (mu_req_dir),
+	.d_req_held  (mu_req_held),
+	.d_dir_we    (ex_dec.mem_wr),
+	.d_dir_line  (ex_zero),
 	.d_we        (mu_we),
 	.d_kind      (mu_kind),
 	.d_addr      (mu_addr),
@@ -3232,6 +3260,8 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.d_xl_flush  (mem_fault | (ex_leave & (ex_exc | (ex_last & (is_rfi | is_mtmsr | is_xlate))))),
 	.d_gnt       (mu_gnt),
 	.d_rvalid    (mu_rvalid),
+	.d_rv_hit    (mu_rv_hit),
+	.d_rv_miss   (mu_rv_miss),
 	.d_rdata     (mu_bus_rdata),
 	.d_rwide     (mu_rwide),
 	.d_rdata_next (mu_rdata_next),
@@ -3251,6 +3281,8 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.dbus_wt     (db_wt),
 	.dbus_gnt    (db_gnt),
 	.dbus_rvalid (db_rvalid),
+	.dbus_rv_hit (dc_rv_hit),
+	.dbus_rv_miss (dc_rv_miss),
 	.dbus_rdata  (db_rdata),
 	.dbus_rwide  (db_rwide),
 	.dbus_rdata_next (db_rdata_next)
@@ -3327,6 +3359,10 @@ DSPPC603_cache #(.WRITABLE (0), .IDXW (IC_IDXW), .WAYS (CACHE_WAYS)) icache
 	.gnt        (ib_gnt),
 	.rvalid     (ib_rvalid),
 	.rdata      (ib_rdata),
+	/* verilator lint_off PINCONNECTEMPTY */
+	.lookup_hit (), .rv_hit (), .rv_miss (), .rwide_hit (),
+	.way_sel    (), .way_data (), .way_data_next (),
+	/* verilator lint_on PINCONNECTEMPTY */
 	.rerr       (ib_rerr),
 	/* verilator lint_off PINCONNECTEMPTY */
 	.rvalid_wide (),
@@ -3380,6 +3416,13 @@ DSPPC603_cache #(.WRITABLE (1), .LATE_ANSWER (0), .IDXW (DC_IDXW), .WAYS (CACHE_
 	.gnt        (db_gnt),
 	.rvalid     (db_rvalid),
 	.rdata      (db_rdata),
+	.lookup_hit (dc_hit),
+	.rv_hit     (dc_rv_hit),
+	.rv_miss    (dc_rv_miss),
+	.rwide_hit  (dc_rwide_hit),
+	.way_sel    (dc_way_sel),
+	.way_data   (dc_way_data),
+	.way_data_next (dc_way_next),
 	/* verilator lint_off PINCONNECTEMPTY */
 	.rerr       (),
 	/* verilator lint_on PINCONNECTEMPTY */

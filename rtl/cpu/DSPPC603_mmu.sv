@@ -82,7 +82,13 @@ module DSPPC603_mmu
 	// data access, in the memory unit's bus terms
 	input  logic        d_pre,
 	input  logic [31:0] d_ea_next,
-	input  logic        d_req,
+	// a request passed straight from EX (d_req_dir), or one held in the memory
+	// unit's registers (d_req_held): never both. A direct one is only granted
+	// or not; a miss, a fault or a walk starts from the held one (75 MHz)
+	input  logic        d_req_dir,
+	input  logic        d_req_held,
+	input  logic        d_dir_we,             // the direct request's d_we, and whether it is dcbz
+	input  logic        d_dir_line,
 	input  logic        d_we,
 	input  DSPPC603_pkg::ck_t d_kind,         // what the cache is asked; dcbz faults on a W or I page
 	input  logic [29:0] d_addr,               // word address
@@ -103,6 +109,7 @@ module DSPPC603_mmu
 	input  logic        d_xl_flush,           // MSR, BAT, SDR1 or SR may have changed: drop the cached translations
 	output logic        d_gnt,
 	output logic        d_rvalid,
+	output logic        d_rv_hit, d_rv_miss,  // d_rvalid if the cache's lookup hits, if it misses
 	output logic [31:0] d_rdata,
 	output logic        d_rwide,
 	output logic [31:0] d_rdata_next,
@@ -123,6 +130,7 @@ module DSPPC603_mmu
 	output logic        dbus_wt,              // ... write-through
 	input  logic        dbus_gnt,
 	input  logic        dbus_rvalid,
+	input  logic        dbus_rv_hit, dbus_rv_miss,
 	input  logic [31:0] dbus_rdata,
 	input  logic        dbus_rwide,
 	input  logic [31:0] dbus_rdata_next
@@ -295,11 +303,7 @@ function automatic logic d_sum_page_eq(input logic [19:0] k);
 		d_sum_page_eq = (x == {c[18:0], d_sum_lo[12]});
 	end
 endfunction
-// (when not direct, the page comes from the requester's registers, so
-// that the adder is not in front of the compare on a path never used)
-function automatic logic d_page_is(input logic [19:0] k);
-	d_page_is = d_sum_direct ? d_sum_page_eq(k) : (d_addr_held[29:10] == k);
-endfunction
+wire d_req = d_req_dir | d_req_held;
 // a segment register written since the read-ahead makes it stale too
 logic               i_stale, d_stale;
 // (the I-side's segment register is read a cycle after its page, from
@@ -308,7 +312,7 @@ logic               i_stale, d_stale;
 logic [3:0]         i_sr_seg;
 wire                i_fresh  = (i_page_q == i_addr[31:12]) & (i_sr_seg == i_page_q[19:16]) &
                                ~i_stale & ~i_tlb_collision;
-wire                d_fresh  = d_page_is(d_page_q) & ~d_stale & ~d_tlb_collision;
+wire                d_fresh  = (d_addr_held[29:10] == d_page_q) & ~d_stale & ~d_tlb_collision;   // (a held request's)
 logic               d_rd;                          // read the DTLB for d_page now
 wire [TLB_BITS-1:0] d_idx    = d_page[TLB_BITS-1:0];
 
@@ -391,12 +395,18 @@ logic [DXL_N-1:0] d_cached_valid;
 logic [19:0] d_cached_page [DXL_N];
 logic [DXL_N-1:0] d_cached_dr, d_cached_pr;
 logic [1:0] d_cached_next;                 // round-robin replacement
-logic [DXL_N-1:0] d_cached_match;
+// (matched apart for the direct request, by its adder's operands, and for the
+// held one, from registers)
+logic [DXL_N-1:0] d_cached_live, d_match_dir, d_match_held, d_cached_match;
 always_comb
-	for (int n = 0; n < DXL_N; n++)
-		d_cached_match[n] = d_cached_valid[n] & d_page_is(d_cached_page[n]) &
-		                    (d_cached_dr[n] == msr_dr) & (d_cached_pr[n] == msr_pr);
+	for (int n = 0; n < DXL_N; n++) begin
+		d_cached_live[n]  = d_cached_valid[n] & (d_cached_dr[n] == msr_dr) & (d_cached_pr[n] == msr_pr);
+		d_match_dir[n]    = d_cached_live[n] & d_sum_page_eq(d_cached_page[n]);
+		d_match_held[n]   = d_cached_live[n] & (d_addr_held[29:10] == d_cached_page[n]);
+		d_cached_match[n] = d_sum_direct ? d_match_dir[n] : d_match_held[n];
+	end
 wire d_cached_hit = |d_cached_match;
+wire d_held_hit   = |d_match_held;
 xl_t d_hit_load, d_hit_store;
 logic [31:0] d_cached_sr;
 always_comb begin
@@ -657,7 +667,7 @@ logic [31:0] d_dar_q;
 logic        d_align_q;
 
 wire         d_lookup_ready = d_fresh;
-wire         d_ready = d_cached_hit;
+wire         d_ready = d_held_hit;
 wire [31:0]  d_dar_now = (d_addr == d_ea[31:2]) ? d_ea : d_ea_w;
 
 // Register a page's lookup before it can grant a request. Repeated accesses
@@ -667,7 +677,7 @@ wire [31:0]  d_dar_now = (d_addr == d_ea[31:2]) ? d_ea : d_ea_w;
 // writes, isync, tlbie, exceptions) and SR/TLB writes invalidate them all; a
 // mispredicted branch keeps them.
 always_ff @(posedge clk) begin
-	if ((d_state == D_IDLE) & d_req & ~d_cached_hit & d_lookup_ready) begin
+	if ((d_state == D_IDLE) & d_req_held & ~d_held_hit & d_lookup_ready) begin
 		d_cached_page[d_cached_next] <= d_page_q;
 		d_cached_dr[d_cached_next] <= msr_dr;
 		d_cached_pr[d_cached_next] <= msr_pr;
@@ -686,25 +696,33 @@ end
 // alignment exception on a W or I page), ANDed with the match: dxl's
 // composition over the matched entries was three levels in front of the
 // grant (the 66 MHz work, 2026-10-24; checked against dxl.ok below)
-logic [DXL_N-1:0] d_ok_vec;
+logic [DXL_N-1:0] d_ok_vec, d_ok_vec_dir;
 always_comb
-	for (int n = 0; n < DXL_N; n++)
+	for (int n = 0; n < DXL_N; n++) begin
 		d_ok_vec[n] = (d_we ? d_cached_store[n].ok : d_cached_load[n].ok) &
 		              ~(d_line & (d_cached_load[n].wimg[3] | d_cached_load[n].wimg[2]));
-wire d_ok_hit = |(d_cached_match & d_ok_vec);
+		d_ok_vec_dir[n] = (d_dir_we ? d_cached_store[n].ok : d_cached_load[n].ok) &
+		                  ~(d_dir_line & (d_cached_load[n].wimg[3] | d_cached_load[n].wimg[2]));
+	end
+wire d_ok_dir = |(d_match_dir & d_ok_vec_dir);
+wire d_ok_hit = |(d_match_held & d_ok_vec);
 /* synthesis translate_off */
-always_ff @(posedge clk)
-	if (~reset & d_req & d_ready & (d_ok_hit != dxl.ok))
+always_ff @(posedge clk) begin
+	if (~reset & d_req & d_cached_hit & ((d_sum_direct ? d_ok_dir : d_ok_hit) != dxl.ok))
 		$fatal(1, "the per-entry ok differs from the translation's");
+	if (~reset & ((d_req_dir & (d_req_held | ~d_sum_direct)) | (d_req_held & d_sum_direct)))
+		$fatal(1, "a data request is both direct and held");
+end
 /* synthesis translate_on */
-wire d_dreq = (d_state == D_IDLE) & d_req & d_ready & d_ok_hit & ~w_bus;
+wire d_dreq = (d_state == D_IDLE) & ~w_bus & ((d_req_dir & d_ok_dir) | (d_req_held & d_ok_hit));
 
 always_comb begin
 	d_rd    = 1'b0;
 	w_req_d = 1'b0;
 	d_gnt   = 1'b0;
 	case (d_state)
-		D_IDLE: if (d_req) begin
+		D_IDLE: if (d_req_dir)              d_gnt = dbus_gnt & ~w_bus;   // (dbus_gnt is of d_dreq)
+		else if (d_req_held) begin
 			if (~d_lookup_ready & ~d_ready)  d_rd  = 1'b1;
 			else if (~d_ready)              ;      // wait for the registered lookup
 			else if (d_ok_hit)              d_gnt = dbus_gnt & ~w_bus;
@@ -714,7 +732,7 @@ always_comb begin
 			else if (d_xl_seen_q & d_xl_fault_q) d_gnt = 1'b1;
 		end
 		D_WREQ:                             w_req_d = 1'b1;
-		D_WALK: if (w_done & ~d_cancelled & d_req) begin
+		D_WALK: if (w_done & ~d_cancelled & d_req_held) begin
 			if (~w_found | w_pfault)        d_gnt = 1'b1;
 		end
 		D_RETRY:                            d_rd  = 1'b1;
@@ -731,7 +749,7 @@ end
 logic d_xl_fault_q, d_xl_ok_q, d_xl_align_q, d_xl_seen_q;
 logic [31:0] d_xl_info_q;
 always_ff @(posedge clk) begin
-	d_xl_seen_q  <= (d_state == D_IDLE) & d_req & d_ready & ~d_ok_hit & ~reset;   // (a miss or a fault: not granted, so held)
+	d_xl_seen_q  <= (d_state == D_IDLE) & d_req_held & d_ready & ~d_ok_hit & ~reset;   // (a miss or a fault: not granted, so held)
 	d_xl_fault_q <= dxl.fault;
 	d_xl_ok_q    <= dxl.ok;
 	d_xl_align_q <= dxl.align;
@@ -740,7 +758,7 @@ end
 /* synthesis translate_off */
 always_ff @(posedge clk)
 	if (~reset & d_xl_seen_q & (d_state == D_IDLE) & ~d_cancel) begin
-		if (~d_req)
+		if (~d_req_held)
 			$fatal(1, "the data request of a missed or faulted lookup is gone a cycle later");
 		if (d_ready & ((d_xl_fault_q != dxl.fault) | (d_xl_ok_q != dxl.ok)))
 			$fatal(1, "the data lookup's registered outcome differs from the request's a cycle later (fault %b->%b ok %b->%b we %b)",
@@ -749,7 +767,7 @@ always_ff @(posedge clk)
 /* synthesis translate_on */
 always_ff @(posedge clk) begin
 	case (d_state)
-		D_IDLE: if (d_xl_seen_q & d_req & ~d_cancel) begin
+		D_IDLE: if (d_xl_seen_q & d_req_held & ~d_cancel) begin
 			if (d_xl_fault_q) d_state <= D_FAULT;  // (its DSISR and DAR: below)
 			else if (~d_xl_ok_q) d_state <= D_WREQ;
 		end
@@ -759,7 +777,7 @@ always_ff @(posedge clk) begin
 		end
 		else if (d_cancel) d_state <= D_IDLE;
 		D_WALK: if (w_done) begin
-			if (d_cancelled | d_cancel | ~d_req) d_state <= D_IDLE;
+			if (d_cancelled | d_cancel | ~d_req_held) d_state <= D_IDLE;
 			else if (~w_found) begin
 				d_state   <= D_FAULT;
 				d_info_q  <= X_NOPAGE | (d_we ? X_STORE : 32'd0);
@@ -803,6 +821,8 @@ always_ff @(posedge clk) begin
 end
 
 assign d_rvalid = (d_outstanding & dbus_rvalid) | (d_state == D_FAULT);
+assign d_rv_hit  = (d_outstanding & dbus_rv_hit)  | (d_state == D_FAULT);
+assign d_rv_miss = (d_outstanding & dbus_rv_miss) | (d_state == D_FAULT);
 assign d_rdata  = dbus_rdata;
 assign d_rwide  = d_outstanding & dbus_rwide;
 assign d_rdata_next = dbus_rdata_next;

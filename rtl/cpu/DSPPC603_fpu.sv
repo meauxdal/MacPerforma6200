@@ -30,7 +30,8 @@
 //    x * y + z   fadd (y = 1), fmul (z absent: the product goes straight to
 //                the back end, a cycle fewer), fmadd..., frsp and fctiw
 //                (product absent, z = operand)
-//    x / z       fdiv, fres (x = 1); two quotient bits per cycle
+//    x / z       fdiv, fres (x = 1); two quotient bits per cycle, which
+//                makes fdiv 33 cycles and fdivs 19 (a 603: 33 and 18)
 //
 //  followed by a shared normalise - shift - round - pack back end.
 //
@@ -61,7 +62,7 @@ module DSPPC603_fpu
 	input  logic        clk,
 	input  logic        reset,
 	input  logic        flush,
-	input  logic        no_early,     // MSR[FE0] | MSR[FE1]: answer from S_DONE only (see the response)
+	input  logic        no_early,     // (unused: every answer comes from registers)
 
 	input  logic        req_valid,
 	output logic        req_ready,
@@ -76,7 +77,7 @@ module DSPPC603_fpu
 	input  logic [31:0] fpscr_in,
 
 	output logic        resp_valid,
-	output logic        resp_back,    // ... and that it is the back's (S_DONE), from the state alone: the queue's live pop
+	output logic        resp_back,    // ... and that it is no move or select, from the state alone: the queue's live pop
 	input  logic        resp_ready,
 	output logic [63:0] result,
 	output logic        result_we,
@@ -443,16 +444,19 @@ typedef enum logic [4:0] {
 	S_ROUND,    // round, range checks, pack
 	S_DIV0,     // divide set-up
 	S_DIV,      // two quotient bits per cycle
-	S_RSQ,      // reciprocal square root estimate
-	S_DONE      // results presented
+	S_RSQ       // reciprocal square root estimate
 } state_t;
 
 // The unit is two halves with their own state, so that a second operation
 // can be in the front (the request, the normaliser, the multiplier or
 // fadd's alignment, the divider, the estimate) while the first is in the
-// back (the adder, the count, normalise, shift, round, done). state is the
-// back's; the front hands over when the back is free (hand_now, below).
+// back (the adder, the count, normalise, shift, round) and a third waits in
+// the answer's registers (fin_*, fin_v). state is the back's; the front hands
+// over when the back is free (hand_now, below). Each half moves on by the
+// next one's registered state alone, never by the requester's readiness
+// (75 MHz: MEM's room was in front of every register here).
 state_t state;
+logic   fin_v;             // an answer is presented, until it is taken
 typedef enum logic [3:0] {
 	F_IDLE,
 	F_OPND,     // OPERAND_REG: the operands are in their registers; a compare waits for the back here
@@ -492,7 +496,8 @@ logic        s_z;          // sign the addend contributes with
 logic        p_zero;       // no product
 logic        z_zero;       // no addend
 
-// what S_DONE presents
+// the answer
+logic [31:0] fin_fpscr;    // the FPSCR its operation saw (its enables)
 logic [63:0] fin_result;
 logic [31:0] fin_set;
 logic        fin_fr;
@@ -575,13 +580,13 @@ logic               zst;
 wire signed [13:0] e_prod = ex + ey;
 wire signed [13:0] e_dist = e_prod - ez + 14'sd108;
 wire               pin_z  = p_zero | (~z_zero & e_dist[13]);
-// the back is free for a handoff: idle, or answering this cycle
-// (the early answer from S_ROUND is off since the 66 MHz work, 2026-10-24: the
-// rounding, the range checks and the result's class were then in front of
-// the completion queue's RAM, the CPU's slowest family; every operation now
-// answers from S_DONE's registers, a cycle later, as it did with traps on)
-wire               in_round  = 1'b0;
-wire               back_free = (state == S_IDLE) | ((in_round | (state == S_DONE)) & resp_ready);
+// the back is free for a handoff: idle, or its result moves to the answer's
+// registers at this edge
+// (every operation answers from those: the rounding, the range checks and
+// the result's class were in front of the completion queue's RAM)
+wire               back_free = (state == S_IDLE) | ((state == S_ROUND) & ~fin_v);
+// ... and the answer's registers, for a result that skips the back, in order
+wire               fin_free  = (state == S_IDLE) & ~fin_v;
 
 function automatic logic [161:0] align_z(input logic [52:0] m, input logic [7:0] amount);
 	logic [160:0] v;
@@ -685,11 +690,36 @@ wire [161:0] norm_raw = r_q << lz_q;
 // zero (every other count is exact).
 wire         n_fix = ~norm_raw[161] & ~rzero_q;
 wire [161:0] norm  = n_fix ? {norm_raw[160:0], 1'b0} : norm_raw;
-// the sticky bits for both n_fix values, ORed from the shift beside n_fix
-// (which then only selects) rather than behind it
-wire st_w0 = |norm_raw[97:0],  st_w1 = |norm_raw[96:0];
-wire st_s0 = |norm_raw[136:0], st_s1 = |norm_raw[135:0];
-wire st_d0 = |norm_raw[107:0], st_d1 = |norm_raw[106:0];
+// The sticky bits: any of norm_raw's low k bits, which are r_q's bits below
+// k - lz_q, tested there under a mask beside the shift, not behind it. With
+// n_fix the shifted sum has one bit fewer below the rounding point: that is
+// what is tested, the bit between them added for the other case.
+function automatic logic st_below(input logic [161:0] r, input logic [7:0] k, input logic [7:0] lz);
+	logic signed [8:0] n;          // so many low bits of r
+	logic [15:0]       fine;
+	logic [175:0]      v;
+	begin
+		n    = $signed({1'b0, k}) - $signed({1'b0, lz});
+		fine = ~(16'hFFFF << n[3:0]);
+		v    = {14'd0, r};
+		st_below = 1'b0;
+		for (int g = 0; g < 11; g++)
+			if (~n[8]) begin
+				if (n[7:4] > 4'(g))       st_below = st_below | (|v[16*g +: 16]);
+				else if (n[7:4] == 4'(g)) st_below = st_below | (|(v[16*g +: 16] & fine));
+			end
+	end
+endfunction
+wire st_w1 = st_below(r_q, 8'd97, lz_q);
+wire st_r1 = st_below(r_q, sgl_q ? 8'd136 : 8'd107, lz_q);
+wire st_w0 = st_w1 | norm_raw[97];
+wire st_r0 = st_r1 | (sgl_q ? norm_raw[136] : norm_raw[107]);
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & (state == S_NORM) &
+	    ((st_w1 != (|norm_raw[96:0])) | (st_r1 != (sgl_q ? |norm_raw[135:0] : |norm_raw[106:0]))))
+		$fatal(1, "the masked sticky bits differ from the shifted sum's");
+/* synthesis translate_on */
 
 // exponent of the leading one, and where rounding happens: made for
 // both n_fix values beside the shifter, n_fix (the shifted top bit) then
@@ -724,9 +754,9 @@ logic        rb_q;         // first dropped bit
 logic        sk_q;         // any later bit
 
 // ---- divide ----------------------------------------------------------------
-// Restoring, radix 4, two steps a cycle in cascade. The operands are
-// normalised, so the first quotient bit is 0 or 1; every cycle after that
-// produces four more (28 steps for a double, 14 for a single: whole pairs).
+// Restoring, radix 4, a step a cycle. The operands are normalised, so the
+// first quotient bit is 0 or 1; every cycle after that produces two more (28
+// steps for a double, 14 for a single).
 logic [52:0] d_rem;
 logic [54:0] d_three;      // 3 * divisor
 logic [56:0] d_quo;
@@ -747,23 +777,7 @@ always_comb begin
 	else                begin d_digit = 2'd0; d_next = d_r4[52:0]; end
 end
 
-// the second step, behind the first in the same cycle
-wire [55:0] d_r4_b = {1'b0, d_next, 2'b00};
-wire [55:0] d_t1_b = d_r4_b - {3'd0, mz};
-wire [55:0] d_t2_b = d_r4_b - {2'd0, mz, 1'b0};
-wire [55:0] d_t3_b = d_r4_b - {1'b0, d_three};
-
-logic [1:0]  d_digit_b;
-logic [52:0] d_next_b;
-
-always_comb begin
-	if (~d_t3_b[55])      begin d_digit_b = 2'd3; d_next_b = d_t3_b[52:0]; end
-	else if (~d_t2_b[55]) begin d_digit_b = 2'd2; d_next_b = d_t2_b[52:0]; end
-	else if (~d_t1_b[55]) begin d_digit_b = 2'd1; d_next_b = d_t1_b[52:0]; end
-	else                  begin d_digit_b = 2'd0; d_next_b = d_r4_b[52:0]; end
-end
-
-wire [56:0] d_quo_next = {d_quo[52:0], d_digit, d_digit_b};
+wire [56:0] d_quo_next = {d_quo[54:0], d_digit};
 
 // ---- reciprocal square root estimate ---------------------------------------
 // Seven fraction bits, by the low bit of the exponent and the top four
@@ -938,7 +952,7 @@ end
 wire op_compare = (ictl.op == FPU_CMPU) | (ictl.op == FPU_CMPO);
 // a request arrives: the front is free, and for a move or select
 // (answered in the request cycle) the back holds no answer it would meet
-wire take     = req_valid & (fstate == F_IDLE) & (~op_simple | (state == S_IDLE));
+wire take     = req_valid & (fstate == F_IDLE) & (~op_simple | fin_free);
 wire go       = (OPERAND_REG != 0) ? (fstate == F_OPND) : take;           // ... and its operands are in hand
 wire start    = go & ~op_simple;
 wire cmp_q    = (ctl_q.op == FPU_CMPU) | (ctl_q.op == FPU_CMPO);
@@ -955,16 +969,12 @@ logic flush_q;    // the flush, a cycle late (see the handoff)
 // is free; the operation's control goes with it
 wire hand_cmp  = (fstate == F_OPND) & cmp_q;
 wire hand_spec = (fstate == F_SPEC) | (sp_check & sp_valid);
-wire hand_data = (fstate == F_ALGN) | (fstate == F_MUL2) | ((fstate == F_DIV) & (d_cnt == 5'd0)) | (fstate == F_RSQ);
-wire hand_now  = back_free & (hand_cmp | hand_spec | hand_data);
-// The back's working registers (the sum's operands, r_q, lz_q ...) load
-// whenever the back is idle or holds an answer, taken or not (back_room: from
-// the state alone), reloading the same values while the front waits; S_DONE
-// answers from fin_* only, so they are free then. The states and fin_* keep
-// back_free, which waits for the answer's taking (resp_ready: MEM's room, a
-// late signal that was then the enable of ~170 registers; the 66 MHz work,
-// 2026-10-24).
-wire back_room = (state == S_IDLE) | (state == S_DONE);
+wire hand_data = (fstate == F_ALGN) | (fstate == F_MUL2) | ((fstate == F_DIV) & (d_cnt == 5'd0));
+wire hand_rsq  = (fstate == F_RSQ) & ~hand_spec;
+// a compare, a special result and the estimate go to the answer directly
+wire hand_fin  = fin_free & (hand_cmp | hand_spec | hand_rsq);
+wire hand_back = back_free & hand_data & ~hand_spec;
+wire hand_now  = hand_fin | hand_back;
 
 always_ff @(posedge clk) begin
 	// ---- the front -----------------------------------------------------------
@@ -1038,7 +1048,7 @@ always_ff @(posedge clk) begin
 		// The product is a * 1.0 exactly: the operand at bits 104-52, as
 		// F_MUL2 would sum it. The distance and the aligned addend in one
 		// cycle (the exponents are registers here).
-		if (back_room) begin
+		if (back_free) begin
 			e_win <= a_pin ? (ez - 14'sd108) : e_prod;
 			sr    <= algn_sr;
 			p_q   <= {1'b0, mx, 52'd0};
@@ -1052,11 +1062,10 @@ always_ff @(posedge clk) begin
 				rzero_q  <= 1'b0;
 			end
 		end
-		if (back_free) state <= (z_zero & ~p_zero) ? S_NORM : S_ADD;
 	end
 
 	F_MUL2: begin
-		if (back_room) begin
+		if (back_free) begin
 			p_q <= p_sum;
 			{zal, zst} <= align_z(mz, sr_f);
 			e_win <= e_win_f;
@@ -1069,7 +1078,6 @@ always_ff @(posedge clk) begin
 				rzero_q  <= 1'b0;
 			end
 		end
-		if (back_free) state <= (z_zero & ~p_zero) ? S_NORM : S_ADD;
 	end
 
 	F_DIV0: begin
@@ -1083,44 +1091,34 @@ always_ff @(posedge clk) begin
 			d_quo <= 57'd0;
 		end
 		d_three <= {2'b00, mz} + {1'b0, mz, 1'b0};
-		d_cnt   <= f_sgl ? 5'd6 : 5'd13;          // pairs of steps, less one
+		d_cnt   <= f_sgl ? 5'd13 : 5'd27;         // steps, less one
 		fstate  <= F_DIV;
 	end
 
 	F_DIV: begin
-		// (the last pair's step is not taken: the quotient and the remainder
-		// go to the back from d_quo_next and d_next_b as they stand, so the
-		// back's readiness is not these registers' enable; the 66 MHz work)
+		// (the last step is not taken: the quotient and the remainder go to
+		// the back from d_quo_next and d_next as they stand)
 		if (d_cnt != 5'd0) begin
-			d_rem <= d_next_b;
+			d_rem <= d_next;
 			d_quo <= d_quo_next;
 			d_cnt <= d_cnt - 5'd1;
 		end
-		if ((d_cnt == 5'd0) & back_room) begin
+		if ((d_cnt == 5'd0) & back_free) begin
 			// the first quotient bit lands on window bit 161; the quotient of
 			// normalised operands is in (1/2, 2), so it or the next is the top
 			r_q      <= f_sgl ? {d_quo_next[28:0], 133'd0} : {d_quo_next, 105'd0};
 			r_sign   <= s_p_f;
-			r_sticky <= (d_next_b != 53'd0);
+			r_sticky <= (d_next != 53'd0);
 			e_win    <= ex - ez - 14'sd161;
 			lz_q     <= {7'd0, ~(f_sgl ? d_quo_next[28] : d_quo_next[56])};
 			rzero_q  <= 1'b0;
 		end
-		if ((d_cnt == 5'd0) & back_free) state <= S_NORM;
 	end
 
-	F_RSQ: if (back_free) begin
-		fin_result  <= {1'b0, rsq_bexp, rsqrte_table({rsq_top[0], mz[51:48]}), 45'd0};
-		fin_set     <= 32'd0;
-		fin_fr      <= 1'b0;
-		fin_fi      <= 1'b0;
-		fin_fprf_we <= 1'b1;
-		fin_den     <= 1'b0;
-		state       <= S_DONE;
-	end
-
-	default: ;         // F_SPEC: waits for the back (hand_now)
+	default: ;         // F_RSQ, F_SPEC: wait for the answer's registers (hand_fin)
 	endcase
+
+	if (fin_v & resp_ready) fin_v <= 1'b0;
 
 	// ---- the back ------------------------------------------------------------
 	case (state)
@@ -1183,7 +1181,7 @@ always_ff @(posedge clk) begin
 		// so round next. Integers and denormals take S_SHIFT.
 		k_q   <= sgl_q ? {40'd0, norm[161:138]} : {11'd0, norm[161:109]};
 		rb_q  <= sgl_q ? norm[137] : norm[108];
-		sk_q  <= r_sticky | (sgl_q ? (n_fix ? st_s1 : st_s0) : (n_fix ? st_d1 : st_d0));
+		sk_q  <= r_sticky | (n_fix ? st_r1 : st_r0);
 		state <= (int_q | (tiny & ~ue)) ? S_SHIFT : S_ROUND;
 	end
 
@@ -1194,20 +1192,19 @@ always_ff @(posedge clk) begin
 		state <= S_ROUND;
 	end
 
-	S_ROUND: if (~hand_now) begin
-		// answered from here (below); held in S_DONE if not taken. A handoff
-		// in the answer's cycle has set the state and the registers above:
-		// those writes stand (the answer is taken from rnd_* this cycle).
+	S_ROUND: if (~fin_v) begin
+		fin_v       <= 1'b1;
+		fin_fpscr   <= fpscr_q;
+		fin_compare <= 1'b0;
 		fin_result  <= rnd_result;
 		fin_set     <= rnd_set;
 		fin_fr      <= rnd_fr;
 		fin_fi      <= rnd_fi;
 		fin_fprf_we <= ~int_q;
 		fin_den     <= rnd_den;
-		state       <= S_DONE;
+		state       <= S_IDLE;    // (or the next operation's, below)
 	end
 
-	S_DONE: if (resp_ready & ~hand_now) state <= S_IDLE;
 	default: ;         // S_IDLE: the front's handoff sets the state
 	endcase
 
@@ -1270,7 +1267,9 @@ always_ff @(posedge clk) begin
 	// ---- the handoff ---------------------------------------------------------
 	// (after the stages: it decides the states where both have a say)
 	sp_check <= start;
-	if (hand_now) begin
+	if (hand_now) fstate <= F_IDLE;
+	if (hand_back) begin
+		state   <= ((fstate == F_DIV) | (z_zero & ~p_zero)) ? S_NORM : S_ADD;
 		sgl_q   <= f_sgl;
 		int_q   <= f_int;
 		div_q   <= f_div;
@@ -1281,27 +1280,33 @@ always_ff @(posedge clk) begin
 		fpscr_q <= f_fpscr;
 		s_p     <= s_p_f;
 		s_z     <= s_z_f;
+	end
+	if (hand_fin) begin
+		fin_v       <= 1'b1;
+		fin_fpscr   <= f_fpscr;
 		fin_compare <= hand_cmp;
-		fstate  <= F_IDLE;
+		fin_fr      <= 1'b0;
+		fin_fi      <= 1'b0;
+		fin_den     <= 1'b0;
 		if (hand_cmp) begin
 			fin_result    <= b_q;
 			fin_cmp_fpscr <= cmp_fpscr;
 			fin_cmp_set   <= cmp_set;
 			fin_cmp_cr    <= cmp_cc;
-			state         <= S_DONE;
+		end
+		else if (hand_rsq) begin
+			fin_result  <= {1'b0, rsq_bexp, rsqrte_table({rsq_top[0], mz[51:48]}), 45'd0};
+			fin_set     <= 32'd0;
+			fin_fprf_we <= 1'b1;
 		end
 		// the stage begun is abandoned for a result that needs no arithmetic
-		if (hand_spec) begin
+		else begin
 			fin_result  <= sp_result;
 			fin_set     <= sp_set;
-			fin_fr      <= 1'b0;
-			fin_fi      <= 1'b0;
 			fin_fprf_we <= sp_fprf_we;
-			fin_den     <= 1'b0;
-			state       <= S_DONE;
 		end
 	end
-	else if (sp_check & sp_valid) fstate <= F_SPEC;   // ... when the back is free
+	else if (sp_check & sp_valid) fstate <= F_SPEC;   // ... when that is free
 
 	if (fstate == F_IDLE) pre_phase <= 1'b0;
 	// (the flush a cycle late, from a register: it comes from the pipeline's
@@ -1313,83 +1318,64 @@ always_ff @(posedge clk) begin
 		state    <= S_IDLE;
 		fstate   <= F_IDLE;
 		sp_check <= 1'b0;
-		fin_compare <= 1'b0;
+		fin_v    <= 1'b0;
 	end
 end
 
-assign req_ready  = (fstate == F_IDLE) & (~op_simple | (state == S_IDLE));
+assign req_ready  = (fstate == F_IDLE) & (~op_simple | fin_free);
 assign req_simple = op_simple & ~op_compare;
-assign resp_back  = (state == S_DONE);
+assign resp_back  = fin_v;
 
 // ---- response --------------------------------------------------------------
 // An enabled invalid operation or zero divide leaves the target register and
 // the result class alone.
-// The rounded result is answered in S_ROUND itself (a cycle sooner than
-// from S_DONE's registers) when FP exceptions cannot trap (no_early low);
-// it then goes only into the requester's registers (the FPSCR, the CR, the
-// next stage's result). With traps enabled the answer comes from S_DONE,
-// and fex, which the requester's trap decision uses, is taken from S_DONE's
-// registers alone (never from the rounding logic).
-wire [63:0] f_result   = in_round ? rnd_result : fin_result;
-wire [31:0] f_set      = in_round ? rnd_set : fin_set;
-wire        f_fr       = in_round ? rnd_fr : fin_fr;
-wire        f_fi       = in_round ? rnd_fi : fin_fi;
-wire        f_fprf_we  = in_round ? ~int_q : fin_fprf_we;
-wire        f_den      = in_round ? rnd_den : fin_den;
-wire        f_compare  = ~in_round & fin_compare;
-// S_DONE's FPSCR from its registers alone, for fex
-wire done_suppress_r = ((|(fin_set & VX_ALL)) & fpscr_q[B_VE]) | (fin_set[B_ZX] & fpscr_q[B_ZE]);
-wire [31:0] done_fpscr_r = fpscr_update(fpscr_q, fin_set, 1'b1,
-                                        fin_fr & ~done_suppress_r, fin_fi & ~done_suppress_r,
-                                        fin_fprf_we & ~done_suppress_r, fprf_of(fin_result, fin_den));
-wire done_vx       = |(f_set & VX_ALL);
-wire done_suppress = (done_vx & fpscr_q[B_VE]) | (f_set[B_ZX] & fpscr_q[B_ZE]);
-wire [31:0] done_fpscr = fpscr_update(fpscr_q, f_set, 1'b1,
-                                      f_fr & ~done_suppress, f_fi & ~done_suppress,
-                                      f_fprf_we & ~done_suppress, fprf_of(f_result, f_den));
+wire done_vx       = |(fin_set & VX_ALL);
+wire done_suppress = (done_vx & fin_fpscr[B_VE]) | (fin_set[B_ZX] & fin_fpscr[B_ZE]);
+wire [31:0] done_fpscr = fpscr_update(fin_fpscr, fin_set, 1'b1,
+                                      fin_fr & ~done_suppress, fin_fi & ~done_suppress,
+                                      fin_fprf_we & ~done_suppress, fprf_of(fin_result, fin_den));
 
 always_comb begin
-	// the FPSCR effects on their own (what fpscr_out applies to fpscr_q),
+	// the FPSCR effects on their own (what fpscr_out applies to fin_fpscr),
 	// for a requester committing the answer against a later FPSCR
 	set_out     = 32'd0;
 	fr_out      = 1'b0;
 	fi_out      = 1'b0;
 	fprf_we_out = 1'b0;
-	fprf_out    = fprf_of(f_result, f_den);
+	fprf_out    = fprf_of(fin_result, fin_den);
 	cmp_out     = 1'b0;
-	if ((state == S_DONE) | in_round) begin
+	if (fin_v) begin
 		// (the answer is the back's, for whoever asked first: the requester
 		// keeps the order)
 		resp_valid = 1'b1;
-		result     = f_result;
-		result_we  = f_compare | ~done_suppress;
-		fpscr_out  = f_compare ? fin_cmp_fpscr : done_fpscr;
-		cr_out     = f_compare ? fin_cmp_cr : done_fpscr[31:28];
-		cmp_out    = f_compare;
-		if (f_compare) begin
+		result     = fin_result;
+		result_we  = fin_compare | ~done_suppress;
+		fpscr_out  = fin_compare ? fin_cmp_fpscr : done_fpscr;
+		cr_out     = fin_compare ? fin_cmp_cr : done_fpscr[31:28];
+		cmp_out    = fin_compare;
+		if (fin_compare) begin
 			set_out     = fin_cmp_set;
 			fprf_we_out = 1'b1;
 			fprf_out    = {1'b0, fin_cmp_cr};
 		end
 		else begin
-			set_out     = f_set;
-			fr_out      = f_fr & ~done_suppress;
-			fi_out      = f_fi & ~done_suppress;
-			fprf_we_out = f_fprf_we & ~done_suppress;
+			set_out     = fin_set;
+			fr_out      = fin_fr & ~done_suppress;
+			fi_out      = fin_fi & ~done_suppress;
+			fprf_we_out = fin_fprf_we & ~done_suppress;
 		end
 	end
 	else begin
 		resp_valid = req_valid & go & op_simple & ~op_compare & simple_rdy;
 		result     = simple_result;
 		result_we  = 1'b1;
-		// Compare has no response until S_DONE. Keep its speculative condition
+		// Compare answers from fin_* only. Keep its speculative condition
 		// and exception update off the requester's commit/redirect network;
 		// the registered fields above carry the valid response.
 		fpscr_out  = op_compare ? ifpscr : simple_fpscr;
 		cr_out     = op_compare ? ifpscr[31:28] : simple_cr;
 	end
-	fex = (state == S_DONE) ? (fin_compare ? fin_cmp_fpscr[30] : done_fpscr_r[30]) :
-	      (state == S_ROUND) ? 1'b0 : fpscr_out[30];
+	fex = fpscr_out[30];
 end
 
 endmodule

@@ -77,6 +77,13 @@ module DSPPC603_cache
 	output logic        rvalid,
 	output logic [31:0] rdata,
 	output logic        rerr,                // with rvalid (the read-only cache): the bus ended the read in an error
+	// The same answer for a requester that cannot wait for the choice of the
+	// way: whether it comes if the lookup hits (rv_hit, wide if rwide_hit) and
+	// if it misses (rv_miss), and each way's word and next, from registers and
+	// the RAMs; lookup_hit and way_sel (from the tag compare) choose
+	output logic        lookup_hit, rv_hit, rv_miss, rwide_hit,
+	output logic [WAYS-1:0]       way_sel,
+	output logic [WAYS-1:0][31:0] way_data, way_data_next,
 	output logic        rvalid_wide,
 	output logic [31:0] rdata_next,
 	output logic        wide_sure,           // the request in hand (S_LOOK on) is wide and will be answered wide
@@ -211,7 +218,7 @@ typedef enum logic [3:0] {
 	S_SNOOP,     // a snoop: the set is out
 	S_PWAIT,     // the memory port is wanted while a posted write drains: look again after it
 	S_WBREAD,    // reading the line to write back, two words a cycle
-	S_UANS       // answering an uncached word from a register (its data came from the memory port)
+	S_UANS       // answering from a register: an uncached word (from the memory port), or a cache instruction
 } state_t;
 
 state_t      state;
@@ -412,6 +419,26 @@ assign rvalid = LATE_ANSWER ? ans_q      : ans_now;
 assign rdata  = LATE_ANSWER ? ans_data_q : ans_data;
 assign rvalid_wide = LATE_ANSWER ? ans_wide_q : ans_wide;
 assign rdata_next = LATE_ANSWER ? ans_data_next_q : ans_data_next;
+// (S_UANS's word stands in every way, and every way is chosen)
+wire ans_other = (state == S_UANS) | (WRITABLE & (state == S_WB) & mem_ack & ~r_after_wb & ~k_zero & ~r_snoop) |
+                 ((state == S_ICBI) & inv_ack);
+assign lookup_hit = hit;
+assign rv_hit     = ((state == S_LOOK) & ans_hit)  | ans_other;
+assign rv_miss    = ((state == S_LOOK) & ans_miss) | ans_other;
+assign rwide_hit  = (state == S_LOOK) & k_word & ~r_ci & enable & wide_hit;
+always_comb
+	for (int w = 0; w < WAYS; w++) begin
+		way_sel[w]       = hit_w[w] | (state == S_UANS);
+		way_data[w]      = (state == S_UANS) ? unc_data : way_word[w];
+		way_data_next[w] = way_word_next[w];
+	end
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ~LATE_ANSWER) begin
+		if (rvalid != (hit ? rv_hit : rv_miss)) $fatal(1, "the answer's hit and miss halves differ from it");
+		if (rvalid & (rvalid_wide != (hit & rwide_hit))) $fatal(1, "the wide answer's hit half differs from it");
+	end
+/* synthesis translate_on */
 
 // the word a read delivers: the word is picked within each way first
 // (its index is known before the tags are compared), the way last, so that
@@ -467,17 +494,13 @@ wire wide_hit = r_wide & (r_word != 3'd7);
 logic [WAYS-1:0] dirty_w;
 always_comb for (int w = 0; w < WAYS; w++) dirty_w[w] = tag_q[w].dirty;
 wire dirty_hit = |(hit_w & dirty_w);
+// (what waits for a dirty bit besides the hit, dcbz and a dcbf or dcbst that
+// hits, is answered from the next state, S_UANS: 75 MHz)
 wire ans_hit  = k_word ? ((r_ci | ~enable) ? (r_we & ~post_v) :
                           (WRITABLE & r_we & r_wt) ? (~post_v & ~wide_hit) : 1'b1) :
-                ~enable ? 1'b1 :
-                k_zero  ? 1'b1 :
-                (k_flush | k_store) ? ~dirty_hit :
-                k_inval ? 1'b1 :
-                k_icbi  ? 1'b0 : 1'b1;
+                ~enable ? 1'b1 : ~(k_zero | k_flush | k_store | k_icbi);
 wire ans_miss = k_word ? (WRITABLE & r_we & ~post_v & (r_ci | ~enable | lock | r_wt)) :
-                ~enable ? 1'b1 :
-                k_zero  ? ~victim_dirty :
-                k_icbi  ? 1'b0 : 1'b1;
+                ~enable ? 1'b1 : ~(k_zero | k_icbi);
 /* synthesis translate_off */
 always_ff @(posedge clk)
 	if (~reset & (state == S_LOOK) & (ans_now != ans_now_c))
@@ -596,16 +619,15 @@ always_comb begin
 				l_data_wd = '0;
 				l_dzero = 1'b1;
 				l_tag_we[wsel] = 1'b1;
-				l_tag_wd = {1'b1, 1'b1, r_tag};
-				ans_now_c = 1'b1;
+				l_tag_wd = {1'b1, 1'b1, r_tag};      // -> S_UANS
 			end
 		end
-		else if ((k_flush | k_store) & hit & tag_q[hit_sel].dirty) ;   // -> S_WB
+		else if ((k_flush | k_store) & dirty_hit) ;      // -> S_WB
 		else if (k_flush | k_inval) begin
 			if (hit) begin l_tag_we[hit_sel] = 1'b1; l_tag_wd = '0; end
-			ans_now_c = 1'b1;
+			ans_now_c = ~(k_flush & hit);                // (dcbf: -> S_UANS)
 		end
-		else if (k_store) ans_now_c = 1'b1;
+		else if (k_store) ans_now_c = ~hit;              // -> S_UANS
 		else if (k_icbi) inv_req = 1'b1;                 // -> S_ICBI
 		else ans_now_c = 1'b1;
 		// the answer itself, flat around the hit (the 66 MHz work, 2026-10-24):
@@ -811,12 +833,12 @@ always_ff @(posedge clk) begin
 			end
 			else begin
 				plru[r_idx] <= touch(tree, wsel);
-				state <= S_IDLE;
+				state <= S_UANS;
 			end
 		end
-		else if ((k_flush | k_store) & hit & tag_q[hit_sel].dirty) begin
+		else if ((k_flush | k_store) & hit) begin
 			r_way <= hit_sel;
-			state <= S_WBREAD;
+			state <= dirty_hit ? S_WBREAD : S_UANS;
 		end
 		else if (k_icbi) state <= S_ICBI;
 		else state <= S_IDLE;
