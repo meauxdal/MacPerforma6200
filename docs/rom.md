@@ -66,8 +66,10 @@ Give [Capella](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d
 
 **2026-12-26, build A01 (60 MHz, commit 0158854):** without a disk it reaches the blinking floppy icon. With a System 7.5.5 IDE disk it starts to the Finder in about 40 seconds from the core's load, in color at 640×480, with the right time. Mouse, keyboard, menus and windows work, and "About This Macintosh" reports a Power Macintosh with 8,192K.
 
-The same build mounted four drives at once: the IDE disk, a SCSI disk (Mac OS rebuilt its desktop file on it), a CD-ROM from a CUE image and a 1.44 MB floppy. A hard restart brought up the "not shut down properly" notice, so writes to the IDE disk persist. Speedometer 4.02 runs its native tests and names the CPU a PPC603; [performance.md](performance.md) has the scores. Not tried: floppy writes, CD audio, serial, other monitors and memory sizes, longer runs.
+The same build mounted four drives at once: the IDE disk, a SCSI disk (Mac OS rebuilt its desktop file on it), a CD-ROM from a CUE image and a 1.44 MB floppy. A hard restart brought up the "not shut down properly" notice, so writes to the IDE disk persist. Speedometer 4.02 runs its native tests and names the CPU a PPC603; [performance.md](performance.md) has the scores. Not tried: floppy writes, CD audio, serial.
 
 ### A disk that starts from IDE
 
 The ROM takes its IDE driver from the disk, and images made for SCSI Macs have none. The test disk joins the partition map and the `Apple_Driver_ATA` partitions of a Mac OS 9.2.2 image with the HFS partition of a System 7.5.5 one. The same image starts in MAME.
+
+**2026-12-26, builds A02 and A03 (60 MHz):** A02 has the reworked CPU, A03 also the second-level cache. Both start with all four drives. A02 ran idle for 16 minutes after its benchmarks and kept the time. A03 also starts with 64 MB of memory and with the 16-inch monitor at 832×624.
