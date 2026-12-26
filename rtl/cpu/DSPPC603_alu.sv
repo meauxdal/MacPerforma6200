@@ -145,8 +145,9 @@ always_comb begin
 	endcase
 
 	case (ctl.rot_op)
-		ROT_SLW:           mask = sh_n[5] ? 32'd0 : mask_gen(5'd0, 5'd31 - sh_n[4:0]);
-		ROT_SRW, ROT_SRAW: mask = sh_n[5] ? 32'd0 : mask_gen(sh_n[4:0], 5'd31);
+		// (a bit of a shift's mask is one function of the six count bits)
+		ROT_SLW:           for (int i = 0; i < 32; i++) mask[i] = (sh_n <= 6'(i));
+		ROT_SRW, ROT_SRAW: for (int i = 0; i < 32; i++) mask[i] = (sh_n <= 6'(31 - i));
 		default:           mask = mask_gen(ctl.mb, ctl.me);
 	endcase
 
@@ -206,11 +207,23 @@ always_comb begin
 end
 
 // ---- count leading zeros ---------------------------------------------------
+// (which nibble is the first that is not zero, and each nibble's own count
+// beside it)
 function automatic logic [5:0] clz32(input logic [31:0] v);
+	logic [7:0]      nz, first;
+	logic [7:0][1:0] low;
 	begin
-		clz32 = 6'd32;
-		for (int i = 0; i < 32; i++)
-			if (v[i]) clz32 = 6'd31 - i[5:0];
+		clz32 = 6'd0;
+		for (int k = 0; k < 8; k++) begin
+			nz[k]  = |v[31 - 4*k -: 4];
+			low[k] = v[31 - 4*k] ? 2'd0 : v[30 - 4*k] ? 2'd1 : v[29 - 4*k] ? 2'd2 : 2'd3;
+		end
+		for (int k = 0; k < 8; k++) begin
+			first[k] = nz[k];
+			for (int j = 0; j < k; j++) first[k] = first[k] & ~nz[j];
+			clz32 = clz32 | ({6{first[k]}} & {1'b0, 3'(k), low[k]});
+		end
+		clz32[5] = ~(|nz);
 	end
 endfunction
 

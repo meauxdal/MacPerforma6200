@@ -455,19 +455,43 @@ wire [2:0] word_bit_next = 3'd7 - r_word_next;
 // which of them the read wants chosen in the answer's cycle from the two
 // word numbers, both registers then: the next access's address is not in
 // front of them)
+// (which way's word is a pending or colliding write's: the parts from the
+// word and set numbers are compared at the read's edge, 75 MHz; checked below)
+logic       pend_w0, pend_w1, landed_w0 [WAYS], landed_w1 [WAYS];   // the word read, and the next
+logic       pend_2nd0, pend_2nd1;                 // ... is the pending write's second word
+wire  [2:0] r_word_p1 = r_word + 3'd1;
+always_ff @(posedge clk) begin
+	pend_w0   <= (rd_idx == r_idx) & (l_dzero | (rd_word == r_word) | (l_dwide & (rd_word == r_word_p1)));
+	pend_w1   <= (rd_idx == r_idx) & (l_dzero | (rd_word_next == r_word) | (l_dwide & (rd_word_next == r_word_p1)));
+	pend_2nd0 <= l_dwide & ~l_dzero & (rd_word == r_word_p1);
+	pend_2nd1 <= l_dwide & ~l_dzero & (rd_word_next == r_word_p1);
+	for (int w = 0; w < WAYS; w++) begin
+		landed_w0[w] <= data_we[w] & ~reset & (rd_idx == wr_idx) & data_wwe[3'd7 - rd_word];
+		landed_w1[w] <= data_we[w] & ~reset & (rd_idx == wr_idx) & data_wwe[3'd7 - rd_word_next];
+	end
+end
 logic [31:0] pending_st, pending_wn;
 logic        pending_dwide;
 logic [2:0]  pending_wword;              // the pending write's first word
-wire [31:0] pending_word      = (pending_dwide & (r_word == pending_wword + 3'd1)) ? pending_wn : pending_st;
-wire [31:0] pending_word_next = (pending_dwide & (r_word == pending_wword)) ? pending_wn : pending_st;
+wire [31:0] pending_word      = pend_2nd0 ? pending_wn : pending_st;
+wire [31:0] pending_word_next = pend_2nd1 ? pending_wn : pending_st;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & (state == S_LOOK))
+		for (int w = 0; w < WAYS; w++)
+			if (((wr_data_we[w] & pend_w0) != (forward_pending & wr_data_we[w] & wr_wwe[word_bit])) |
+			    ((wr_data_we[w] & pend_w1) != (forward_pending & wr_data_we[w] & wr_wwe[word_bit_next])) |
+			    (landed_w0[w] != landed_data_we[w][word_bit]) | (landed_w1[w] != landed_data_we[w][word_bit_next]))
+				$fatal(1, "a forwarded word's registered select differs");
+/* synthesis translate_on */
 always_comb
 	for (int w = 0; w < WAYS; w++) begin
 		// The RAMs give the word and the next (even and odd, in either
 		// order); a pending or colliding write of either replaces it.
-		way_word[w] = (forward_pending & wr_data_we[w] & wr_wwe[word_bit]) ? pending_word :
-		              landed_data_we[w][word_bit] ? landed_word : (r_word[0] ? odd_q[w] : even_q[w]);
-		way_word_next[w] = (forward_pending & wr_data_we[w] & wr_wwe[word_bit_next]) ? pending_word_next :
-		                   landed_data_we[w][word_bit_next] ? landed_word_next : (r_word[0] ? even_q[w] : odd_q[w]);
+		way_word[w] = (wr_data_we[w] & pend_w0) ? pending_word :
+		              landed_w0[w] ? landed_word : (r_word[0] ? odd_q[w] : even_q[w]);
+		way_word_next[w] = (wr_data_we[w] & pend_w1) ? pending_word_next :
+		                   landed_w1[w] ? landed_word_next : (r_word[0] ? even_q[w] : odd_q[w]);
 	end
 logic [31:0] hit_word;
 logic [31:0] hit_word_next;

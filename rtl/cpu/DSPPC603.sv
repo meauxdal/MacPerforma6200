@@ -563,7 +563,7 @@ wire mem_room_pass = ~mo_valid & mem_valid & mem_mem & mu_final & ~mem_resv_set 
 wire mem_room = mem_room_free | (mem_room_pass & ex_pass_ok);
 // (the unit's word is from registers, beside the stall and not behind it)
 logic int_unit_done;
-wire ex_unit_done    = is_int ? int_unit_done : is_fpu ? fpu_resp_ex : 1'b1;
+wire ex_unit_done    = is_int ? int_unit_done : is_fpu ? (fpu_resp_ex & ~fpu_fex_wait) : 1'b1;
 wire ex_regular_done = ~ex_stall & ex_unit_done;
 /* synthesis translate_off */
 always_ff @(posedge clk)
@@ -791,6 +791,11 @@ logic [29:0] btb_target_hold0, btb_target_hold1;
 logic [BTB_SET_BITS-1:0] btb_hold_idx;
 wire [BTB_SET_BITS-1:0] btb_eff_idx = pred_hold ? btb_hold_idx : btb_read_idx;
 wire btb_fresh = btb_read_valid & (btb_eff_idx == btb_idx);
+// (the row as read, for what matters only if it hits: a row written as it was
+// read does not, so its forwarding is not needed there)
+btb_meta_t btb_meta_r0, btb_meta_r1;
+assign btb_meta_r0 = pred_hold ? btb_meta_hold0 : btb_meta_ram0;
+assign btb_meta_r1 = pred_hold ? btb_meta_hold1 : btb_meta_ram1;
 wire [$bits(btb_meta_t)-1:0] btb_meta_bits0 = pred_hold ? btb_meta_hold0 : btb_forward0 ? btb_write_meta : btb_meta_ram0;
 wire [$bits(btb_meta_t)-1:0] btb_meta_bits1 = pred_hold ? btb_meta_hold1 : btb_forward1 ? btb_write_meta : btb_meta_ram1;
 btb_meta_t btb_meta_q0, btb_meta_q1;
@@ -820,19 +825,19 @@ wire btb_way = btb_hit0 ? 1'b0 : btb_hit1 ? 1'b1 :
                (btb_fresh & ~btb_valid_q0) ? 1'b0 : (btb_fresh & ~btb_valid_q1) ? 1'b1 : btb_lru[btb_idx];
 // The prediction uses the hitting way. Replacement chooses a way only on
 // a miss, so its valid/LRU lookup need not feed prediction's target mux.
-wire [1:0] btb_c = btb_hit0 ? btb_meta_q0.count : btb_meta_q1.count;
-wire btb_is_call = btb_hit0 ? btb_meta_q0.call : btb_meta_q1.call;
-wire btb_is_return = btb_hit0 ? btb_meta_q0.ret : btb_meta_q1.ret;
+wire [1:0] btb_c = btb_hit0 ? btb_meta_r0.count : btb_meta_r1.count;
+wire btb_is_call = btb_hit0 ? btb_meta_r0.call : btb_meta_r1.call;
+wire btb_is_return = btb_hit0 ? btb_meta_r0.ret : btb_meta_r1.ret;
 wire [29:0] btb_target_q0 = pred_hold ? btb_target_hold0 : btb_target_ram0;
 wire [29:0] btb_target_q1 = pred_hold ? btb_target_hold1 : btb_target_ram1;
 wire [29:0] btb_target = btb_hit0 ? btb_target_q0 : btb_target_q1;
 wire btb_taken = btb_hit & btb_c[1];
-wire btb_is_ctr = btb_hit0 ? btb_meta_q0.ctr : btb_meta_q1.ctr;
-wire btb_itt = btb_hit0 ? btb_meta_q0.itt : btb_meta_q1.itt;
-wire btb_fold = btb_hit0 ? btb_meta_q0.fold : btb_meta_q1.fold;
-wire btb_hit_cf = (btb_hit0 & btb_meta_q0.cf) | (btb_hit1 & btb_meta_q1.cf);
+wire btb_is_ctr = btb_hit0 ? btb_meta_r0.ctr : btb_meta_r1.ctr;
+wire btb_itt = btb_hit0 ? btb_meta_r0.itt : btb_meta_r1.itt;
+wire btb_fold = btb_hit0 ? btb_meta_r0.fold : btb_meta_r1.fold;
+wire btb_hit_cf = (btb_hit0 & btb_meta_r0.cf) | (btb_hit1 & btb_meta_r1.cf);
 btb_meta_t btb_meta_hit;
-assign btb_meta_hit = btb_hit0 ? btb_meta_q0 : btb_meta_q1;
+assign btb_meta_hit = btb_hit0 ? btb_meta_r0 : btb_meta_r1;
 
 // ---- indirect target table -------------------------------------------------
 // The 68k emulator dispatches every opcode through bclr/bcctr to one of
@@ -879,10 +884,10 @@ wire [31:0] pc_f4 = pc_f + 32'd4;
 wire [31:0] pc_f8 = pc_f + 32'd8;
 logic [1:0] pred_w_itt, pred_w_ras, pred_w_taken, pred_w_cf;
 logic [1:0][29:0] pred_w_tgt;
-assign pred_w_itt   = {2{itt_match & (ITT_BITS != 0)}} & {btb_meta_q1.itt, btb_meta_q0.itt};
-assign pred_w_ras   = {2{ras_read_count != 4'd0}} & {btb_meta_q1.ret & ~btb_meta_q1.itt, btb_meta_q0.ret & ~btb_meta_q0.itt};
-assign pred_w_taken = {btb_meta_q1.count[1], btb_meta_q0.count[1]};
-assign pred_w_cf    = {btb_meta_q1.cf, btb_meta_q0.cf};
+assign pred_w_itt   = {2{itt_match & (ITT_BITS != 0)}} & {btb_meta_r1.itt, btb_meta_r0.itt};
+assign pred_w_ras   = {2{ras_read_count != 4'd0}} & {btb_meta_r1.ret & ~btb_meta_r1.itt, btb_meta_r0.ret & ~btb_meta_r0.itt};
+assign pred_w_taken = {btb_meta_r1.count[1], btb_meta_r0.count[1]};
+assign pred_w_cf    = {btb_meta_r1.cf, btb_meta_r0.cf};
 assign pred_w_tgt   = {btb_target_q1, btb_target_q0};
 logic [1:0][31:0] pred_w_pc;
 always_comb
@@ -1244,7 +1249,8 @@ DSPPC603_seq seq
 	.ldux_rb   (id_ldux_rb),
 	.upd_store (id_upd_store),
 	.upd_load  (id_upd_load),
-	.xer_count (xer[6:0]),
+	.xer_count (xer_count_q),
+	.xer_zero  (xer_count_zero_q),
 	.take      (id_take),
 	.uop       (id_uop),
 	.first     (id_first),
@@ -1265,9 +1271,14 @@ DSPPC603_seq seq
 // the operation with its read flags from the sequencer's shallow copies:
 // the forwarding selects are compared from it (the arms' muxes were in
 // front of the compares)
+// (and its register numbers registered with the reads, below)
+logic [5:0] id_ra_q, id_rb_q, id_rc_q;
 dec_t id_uop_f;
 always_comb begin
 	id_uop_f = id_uop;
+	id_uop_f.ra     = id_ra_q;
+	id_uop_f.rb     = id_rb_q;
+	id_uop_f.rc     = id_rc_q;
 	id_uop_f.ra_rd  = seq_ra_rd;
 	id_uop_f.rb_rd  = seq_rb_rd;
 	id_uop_f.rc_rd  = seq_rc_rd;
@@ -1281,7 +1292,16 @@ end
 // only place that could still be changing it
 // A redirect in the same cycle does not stop the move: the operation arrives
 // in EX already cancelled.
-wire   id_hold  = id_wait_xer & ex_valid;
+// (and a cycle more: the sequencer takes the count, and whether it is zero,
+// from registers behind XER)
+logic       ex_valid_q, xer_count_zero_q;
+logic [6:0] xer_count_q;
+always_ff @(posedge clk) begin
+	ex_valid_q       <= ex_valid;
+	xer_count_q      <= xer[6:0];
+	xer_count_zero_q <= (xer[6:0] == 7'd0);
+end
+wire   id_hold  = id_wait_xer & (ex_valid | ex_valid_q);
 assign id_to_ex = id_valid & ex_ready & ~id_hold;
 assign id_take  = id_to_ex | completion_push_alu;
 assign id_leave = (id_to_ex & (id_last | ~id_dvalid_q)) | completion_push_alu;
@@ -1373,7 +1393,6 @@ wire [31:0] gpr_rd_sc = gpr2_collision[4] ? gpr2_collision_value : gpr_collision
 // The bypass compares use the register numbers the reads used, registered
 // (the fetched word's, or the sequencer's next), not ID's decode of id_insn
 // (checked against it below).
-logic [5:0] id_ra_q, id_rb_q, id_rc_q;
 // ... and whether the instruction decodes at all, likewise registered: the
 // decoder's validity (a deep compare of id_insn) was in id_leave, so in
 // fetch_deliver (fan-out 260) and the read-address registers' enables, the
@@ -1468,14 +1487,26 @@ logic        fpu_resp;                   // the unit's answer, and whom it goes 
 // (an answer with nothing in the order FIFO is a move's or select's, given
 // in its request's cycle, which the FIFO never sees: EX's)
 wire         fo_for_ex  = (fo_count == 4'd0) | fo_ex[fo_head];
-wire         fpu_resp_ex = fpu_resp & fo_for_ex;
+logic        fpu_resp_own;               // (EX's, as the unit has it: from its registers alone)
+wire         fpu_resp_ex = fpu_resp_own;
+// EX's operation with FP traps on commits a cycle after its answer comes: its
+// FEX is then a register, not the whole FPSCR update in front of ex_exc
+logic        fpu_fex_ok_q, fpu_fex_q;
+wire         fpu_fex_wait = exq.is_fpu & ex_dec.fpscr_wr & fp_trap_on & ~fpu_fex_ok_q;
+always_ff @(posedge clk) begin
+	fpu_fex_ok_q <= fpu_resp_own & ~ex_leave & ~id_to_ex & ~fpu_flush & ~reset;
+	fpu_fex_q    <= fpu_fex;
+end
 // (the queue's answer from the unit's state alone: a simple operation's answer,
 // behind EX's stall through its request, was in front of the queue's live pop
 // and so of FPSCR; the 66 MHz work, 2026-10-24. A simple operation is only
 // answered with the back idle, so the order FIFO is empty then: checked below)
 logic        fpu_resp_back;
-wire         fpu_resp_q  = fpu_resp_back & ~fo_for_ex;
+wire         fpu_resp_q  = fpu_resp_back & ~fpu_resp_own;
 /* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ~fpu_flush_q & (fpu_resp_own != (fpu_resp & fo_for_ex)))
+		$fatal(1, "the FPU's owner of the answer differs from the order FIFO's");
 always_ff @(posedge clk)
 	if (~reset & (fpu_resp_q != (fpu_resp & ~fo_for_ex)))
 		$fatal(1, "the queue's FPU answer from the unit's state differs from the response");
@@ -1879,16 +1910,16 @@ wire mo_ld = mo_valid & mo_rd_wr;
 logic mo_dep;
 /* synthesis translate_off */
 wire mo_dep_c = mo_ld &
-    ((ex_dec.ra_rd & (mo_rd == {1'b0, ex_dec.ra}) & ~fa_mem) |
-     (ex_use_b     & (mo_rd == {1'b0, ex_dec.rb}) & ~fb_mem) |
+    ((ex_dec.ra_rd & (mo_rd == {1'b0, ex_dec.ra}) & ~(fa_mem | fa_mem_c | fa_upd_c)) |
+     (ex_use_b     & (mo_rd == {1'b0, ex_dec.rb}) & ~(fb_mem | fb_mem_c | fb_upd_c)) |
      (ex_dec.rc_rd & (mo_rd == {1'b0, ex_dec.rc}) & ~fc_mem) |
      (ex_dec.fra_rd & (mo_rd == {2'b10, ex_dec.fra}) & ~ffa_mem) |
      (ex_dec.frb_rd & (mo_rd == {2'b10, ex_dec.frb}) & ~ffb_mem) |
      (ex_dec.frc_rd & (mo_rd == {2'b10, ex_dec.frc}) & ~ffc_mem)) |
     // ... or a passed load with update's rA (not forwarded from the older slot either)
     (mo_valid & mo_upd &
-     ((ex_dec.ra_rd & (mo_upd_ra == ex_dec.ra) & ~fa_mem) |
-      (ex_use_b     & (mo_upd_ra == ex_dec.rb) & ~fb_mem) |
+     ((ex_dec.ra_rd & (mo_upd_ra == ex_dec.ra) & ~(fa_mem | fa_mem_c | fa_upd_c)) |
+      (ex_use_b     & (mo_upd_ra == ex_dec.rb) & ~(fb_mem | fb_mem_c | fb_upd_c)) |
       (ex_dec.rc_rd & (mo_upd_ra == ex_dec.rc) & ~fc_mem)));
 always_ff @(posedge clk)
 	if (~reset & ex_valid & (mo_dep != mo_dep_c))
@@ -2091,7 +2122,7 @@ always_ff @(posedge clk)
 /* synthesis translate_on */
 
 // a slot's answer is taken at once; EX's when EX can leave
-wire fpu_resp_ready = fo_for_ex ? (mem_room & ex_order_ready) : 1'b1;
+wire fpu_resp_ready = fpu_resp_own ? (mem_room & ex_order_ready & ~fpu_fex_wait) : 1'b1;
 always_ff @(posedge clk) begin
 	// the order of the requests the unit took, for its answers
 	if (fpu_take) begin
@@ -2176,6 +2207,7 @@ DSPPC603_fpu #(.OPERAND_REG (FPU_OPERAND_REG)) fpu
 	.fpscr_in   (fpscr),
 	.resp_valid (fpu_resp),
 	.resp_back  (fpu_resp_back),
+	.resp_own   (fpu_resp_own),
 	.resp_ready (fpu_resp_ready),
 	.result     (fpu_result),
 	.result_we  (fpu_result_we),
@@ -2672,7 +2704,7 @@ assign ex_abort = x_pre | x_sc | x_trap | x_align | x_ecx;   // the instruction 
 // completes, then traps
 // (an FP operation's FEX from the FPU's registered answer: with traps
 // enabled it answers from S_DONE, so the rounding is never in this path)
-wire x_fpen   = ~ex_abort & ex_dec.fpscr_wr & (is_fpu ? fpu_fex : fsys_fex_q) & fp_trap_on;
+wire x_fpen   = ~ex_abort & ex_dec.fpscr_wr & (is_fpu ? fpu_fex_q : fsys_fex_q) & fp_trap_on;
 assign ex_exc = ex_abort | x_fpen;
 
 localparam logic [31:0] SRR1_TEA = 32'h00040000;   // SRR1[13]: a transfer error ended the access
@@ -2913,7 +2945,7 @@ wire [31:0] zs_a = ex_dec.ic.inv_a ? ~op_a : op_a;
 wire        zs_ci = (ex_dec.ic.cin == CIN_ONE) | ((ex_dec.ic.cin == CIN_CA) & xer[29]);
 wire        int_sum_zero = ((zs_a ^ op_b) == {zs_a[30:0] | op_b[30:0], zs_ci});
 wire int_zero_flat = (ex_rs[6] & int_sum_zero) | (ex_rs[7] & ~(|int_log)) | (ex_rs[8] & (ex_dec.ic.sh_reg ? ~(|rot_res_q) : int_rot_imm_zero)) |
-                     (ex_rs[9] & ~(|int_clz)) | (ex_rs[10] & ~(|int_exts)) |
+                     (ex_rs[9] & op_a[31]) | (ex_rs[10] & ~(|int_exts)) |
                      (ex_rs[11] & ~(|int_mul_lo)) | (ex_rs[12] & ~(|int_mul_hi)) | (ex_rs[13] & ~(|int_div_q));
 wire int_neg_flat  = (ex_rs[6] & int_sum[31]) | (ex_rs[7] & int_log[31]) | (ex_rs[8] & (ex_dec.ic.sh_reg ? rot_res_q[31] : int_rot_imm_neg)) |
                      (ex_rs[10] & int_exts[31]) |
@@ -2964,17 +2996,29 @@ wire       fwd_mem_own = mem_valid;   // (if it leaves: fq_kill, at the use)
 wire fs_pop = mem_take & completion_pop & (~completion_queue[completion_head].fp | cq_h_we);
 wire fs_ex  = mem_take & ~completion_pop & fwd_ex_ok;
 wire fs_mem = ~mem_take & fwd_mem_own;
+// A sum or a logical result goes from EX's units straight into ID's A and B,
+// beside MEM's result register, so that an address made of it does not wait
+// (ea_fwd); an updated rA is such a sum
+wire        ex_byp     = ex_rs[6] | ex_rs[7];
+wire [31:0] ex_byp_val = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log);
+wire id_byp_a = ex_valid & ex_byp & id_uop_f.ra_rd & ((ex_dec.rd_wr & ~ex_dec.mem_rd & (ex_dec.rd == id_uop_f.ra)) |
+                                                      (ex_dec.upd & (ex_dec.ra == id_uop_f.ra)));
+wire id_byp_b = ex_valid & ex_byp & id_uop_f.rb_rd & ~id_uop_f.b_imm &
+                ((ex_dec.rd_wr & ~ex_dec.mem_rd & (ex_dec.rd == id_uop_f.rb)) | (ex_dec.upd & (ex_dec.ra == id_uop_f.rb)));
 function automatic logic [14:0] fwd_sel(input dec_t d, input logic from_id);
 	logic [5:0] c_pop, c_ex, c_mem, m_mem, m_wb;
 	logic [2:0] u_ex, u_mem, u;
 	c_pop = rd_match(d, completion_queue[completion_head].rd);
 	c_ex  = ex_rd_wr  ? rd_match(d, ex_rd)  : 6'd0;
 	c_mem = mem_rd_wr ? rd_match(d, mem_rd) : 6'd0;
+	if (from_id & ex_byp & ~ex_dec.mem_rd) c_ex[5:4] = 2'd0;                 // (ID has taken it: id_byp_a)
 	m_mem = ({6{fs_pop}} & c_pop) | ({6{fs_ex}} & c_ex) | ({6{fs_mem}} & c_mem);
 	m_wb  = fwd_wb_v ? rd_match(d, fwd_wb_rd) : 6'd0;
 	if (from_id & ~mo_valid & ~mem_load) m_wb[5:3] = 3'd0;   // (ID has taken it: mem_gives)
+	if (from_id) m_wb[5:4] = m_wb[5:4] & ~{id_byp_a, id_byp_b};   // (... or the newer one from EX)
 	u_ex  = ex_dec.upd ? ra_match(d, ex_dec.ra)  : 3'd0;
 	u_mem = mem_upd    ? ra_match(d, mem_upd_ra) : 3'd0;
+	if (from_id & ex_byp) u_ex[2:1] = 2'd0;
 	u     = ({3{fs_ex}} & u_ex) | ({3{fs_mem}} & u_mem);
 	fwd_sel = {m_mem, m_wb, u};
 endfunction
@@ -3029,13 +3073,17 @@ end
 
 /* synthesis translate_off */
 always_ff @(posedge clk) begin
-	if (~reset & ex_valid & ((fa_wb_c & ~fa_wb & ~fa_mem & (ex_a != wb_result[31:0])) |
-	                         (fb_wb_c & ~fb_wb & ~fb_mem & (ex_b != wb_result[31:0])) |
+	if (~reset & ex_valid & ((fa_wb_c & ~fa_wb & ~fa_mem_c & ~fa_upd_c & (ex_a != wb_result[31:0])) |
+	                         (fb_wb_c & ~fb_wb & ~fb_mem_c & ~fb_upd_c & (ex_b != wb_result[31:0])) |
 	                         (fc_wb_c & ~fc_wb & ~fc_mem & (ex_c != wb_result[31:0]))))
 		$fatal(1, "an operand in WB is neither forwarded nor already taken");
+	if (~reset & ex_valid & (((fa_mem_c | fa_upd_c) & ~fa_mem & (ex_a != mem_result[31:0])) |
+	                         ((fb_mem_c | fb_upd_c) & ~fb_mem & (ex_b != mem_result[31:0]))))
+		$fatal(1, "an operand in MEM is neither forwarded nor already taken");
 	if (~reset & ex_valid)
-		if ({fq_a_mem, fq_b_mem, fq_c_mem, fq_fa_mem, fq_fb_mem, fq_fc_mem,
-		     fa_wb | fa_wb_c, fb_wb | fb_wb_c, fc_wb | fc_wb_c, ffa_wb, ffb_wb, ffc_wb, fq_a_upd, fq_b_upd, fq_c_upd} !=
+		if ({fq_a_mem | fa_mem_c, fq_b_mem | fb_mem_c, fq_c_mem, fq_fa_mem, fq_fb_mem, fq_fc_mem,
+		     fa_wb | fa_wb_c, fb_wb | fb_wb_c, fc_wb | fc_wb_c, ffa_wb, ffb_wb, ffc_wb,
+		     fq_a_upd | fa_upd_c, fq_b_upd | fb_upd_c, fq_c_upd} !=
 		    {fa_mem_c, fb_mem_c, fc_mem_c, ffa_mem_c, ffb_mem_c, ffc_mem_c,
 		     fa_wb_c, fb_wb_c, fc_wb_c, ffa_wb_c, ffb_wb_c, ffc_wb_c, fa_upd_c, fb_upd_c, fc_upd_c})
 			$fatal(1, "registered forwarding select differs from the compare");
@@ -3136,8 +3184,8 @@ always_ff @(posedge clk) begin
 		ex_cf_bh <= id_cf_bh;
 		ex_cf_tgt <= id_cf_tgt;
 		ex_pc8   <= id_pc + 32'd8;
-		ex_a     <= id_a;
-		ex_b     <= id_b;
+		ex_a     <= id_byp_a ? ex_byp_val : id_a;
+		ex_b     <= id_byp_b ? ex_byp_val : id_b;
 		ex_c     <= id_c;
 		ex_fa    <= id_fa;
 		ex_fb    <= id_fb;

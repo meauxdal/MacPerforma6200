@@ -190,6 +190,7 @@ function automatic xl_t translate(
 	input logic [31:0]      s,          // the segment register
 	input logic             tv,         // the TLB entry at ea's index is valid
 	input tlbe_t            te);
+	logic [3:0]  bh, bf;      // each BAT matches; ... and is the first that does
 	logic        bhit;
 	logic [31:0] bpa;
 	logic [1:0]  bpp;
@@ -200,28 +201,31 @@ function automatic xl_t translate(
 		translate = '0;
 
 		// block address translation: the lowest-numbered matching BAT
-		bhit = 1'b0; bpa = 32'd0; bpp = 2'b00; bwimg = 4'd0;
-		for (int i = 3; i >= 0; i--) begin
-			bl = b[2*i][12:2];
-			if ((pr ? b[2*i][0] : b[2*i][1]) && (ea[31:28] == b[2*i][31:28]) &&
-			    ((ea[27:17] & ~bl) == (b[2*i][27:17] & ~bl))) begin
-				bhit  = 1'b1;
-				bpa   = {b[2*i+1][31:28], (b[2*i+1][27:17] & ~bl) | (ea[27:17] & bl), ea[16:0]};
-				bpp   = b[2*i+1][1:0];
-				bwimg = b[2*i+1][6:3];
-			end
+		// (all four compared at once, the first match gating its own fields)
+		bpa = 32'd0; bpp = 2'b00; bwimg = 4'd0;
+		for (int i = 0; i < 4; i++) begin
+			bl    = b[2*i][12:2];
+			bh[i] = (pr ? b[2*i][0] : b[2*i][1]) &
+			        ~(|((ea[31:17] ^ b[2*i][31:17]) & {4'hF, ~bl}));
+		end
+		bf   = {bh[3] & ~(|bh[2:0]), bh[2] & ~(|bh[1:0]), bh[1] & ~bh[0], bh[0]};
+		bhit = |bh;
+		for (int i = 0; i < 4; i++) begin
+			bl    = b[2*i][12:2];
+			bpa   = bpa | ({32{bf[i]}} & {b[2*i+1][31:28], (b[2*i+1][27:17] & ~bl) | (ea[27:17] & bl), ea[16:0]});
+			bpp   = bpp | ({2{bf[i]}} & b[2*i+1][1:0]);
+			bwimg = bwimg | ({4{bf[i]}} & b[2*i+1][6:3]);
 		end
 
 		key = pr ? s[29] : s[30];
 
-		if (!on) begin
-			translate.ok   = 1'b1;
-			translate.pa   = ea;
-			translate.wimg = 4'b0011;
-		end
+		// (the address and attributes whatever the outcome: read only with ok,
+		// but the attributes also by dcbz's check, on a match)
+		translate.pa   = !on ? ea : bhit ? bpa : {te.rpn, ea[11:0]};
+		translate.wimg = !on ? 4'b0011 : bhit ? bwimg : te.wimg;
+
+		if (!on) translate.ok = 1'b1;
 		else if (bhit) begin
-			translate.pa   = bpa;
-			translate.wimg = bwimg;
 			if (fetch ? (bpp == 2'b00) : ((bpp == 2'b00) | (store & (bpp != 2'b10)))) begin
 				translate.fault = 1'b1;
 				translate.info  = X_PROT | (store ? X_STORE : 32'd0);
@@ -246,8 +250,6 @@ function automatic xl_t translate(
 			translate.info  = X_NOEXEC;
 		end
 		else if (tv && te.vsid == s[23:0] && te.tag == ea[27 -: TAGW]) begin
-			translate.pa   = {te.rpn, ea[11:0]};
-			translate.wimg = te.wimg;
 			if (prot_fault(key, te.pp, store)) begin
 				translate.fault = 1'b1;
 				translate.info  = X_PROT | (store ? X_STORE : 32'd0);

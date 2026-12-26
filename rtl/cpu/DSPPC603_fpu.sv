@@ -78,6 +78,7 @@ module DSPPC603_fpu
 	input  logic [31:0] fpscr_in,
 
 	output logic        resp_valid,
+	output logic        resp_own,     // resp_valid, and the answer is the one the requester waits for (req_own)
 	output logic        resp_back,    // ... and that it is no move or select, from the state alone: the queue's live pop
 	input  logic        resp_ready,
 	output logic [63:0] result,
@@ -259,17 +260,19 @@ always_comb begin : simple_ops
 		FPU_NEG:  simple_now = {~ib[63], ib[62:0]};
 		FPU_ABS:  simple_now = {1'b0, ib[62:0]};
 		FPU_NABS: simple_now = {1'b1, ib[62:0]};
-		FPU_SEL:  simple_now = (~a_nan & (a_zero | ~a_s)) ? ic : ib;
-		default: ;
+		default: ;                       // (fsel: frB, or frC below)
 	endcase
 end
+logic [63:0] simple_b;
+assign simple_result = ((ctl_q.op == FPU_SEL) & ~ka_q.nan & (ka_q.zero | ~ka_q.s)) ? c_q : simple_b;
 always_ff @(posedge clk) begin
-	simple_result <= simple_now;
+	simple_b      <= simple_now;
 	simple_rdy    <= take & req_simple & ~(resp_valid & resp_ready) & ~flush & ~reset;
 end
 /* synthesis translate_off */
 always_ff @(posedge clk)
-	if (~reset & req_valid & req_simple & simple_rdy & (simple_result != simple_now))
+	if (~reset & req_valid & req_simple & simple_rdy &
+	    (simple_result != (((ictl.op == FPU_SEL) & ~a_nan & (a_zero | ~a_s)) ? ic : simple_now)))
 		$fatal(1, "a move's operands changed while it was presented");
 /* synthesis translate_on */
 
@@ -754,8 +757,22 @@ wire signed [13:0] ipos0   = 14'sd63 - top0;
 wire signed [13:0] ipos1   = ipos0 + 14'sd1;
 wire signed [13:0] top     = n_fix ? top1 : top0;
 wire               tiny    = n_fix ? tiny1 : tiny0;
-wire signed [13:0] under   = n_fix ? under1 : under0;           // how far below
-wire signed [13:0] int_pos = n_fix ? ipos1 : ipos0;
+// ... and so the places to drop: an integer's units place goes to bit 0, a
+// denormal is rounded at its format's smallest place (so many below: under)
+function automatic logic [6:0] l_of(input fctl_t cc, input logic t, input logic signed [13:0] un, input logic signed [13:0] ip);
+	if (cc.int_)                 l_of = ip[13] ? 7'd0 : (ip > 14'sd65) ? 7'd65 : ip[6:0];
+	else if (t & ~cc.en[B_UE]) begin
+		if (cc.sgl)              l_of = (un > 14'sd25) ? 7'd65 : (7'd40 + un[6:0]);
+		else                    l_of = (un > 14'sd54) ? 7'd65 : (7'd11 + un[6:0]);
+	end
+	else                        l_of = cc.sgl ? 7'd40 : 7'd11;
+endfunction
+wire [6:0] l_of0   = l_of(n_c, tiny0, under0, ipos0);
+wire [6:0] l_of1   = l_of(n_c, tiny1, under1, ipos1);
+wire [4:0] tc_of0  = (under0 > 14'sd24) ? 5'd24 : under0[4:0];
+wire [4:0] tc_of1  = (under1 > 14'sd24) ? 5'd24 : under1[4:0];
+wire signed [13:0] top_up0 = top0 + (n_c.sgl ? 14'sd192 : 14'sd1536);
+wire signed [13:0] top_up1 = top1 + (n_c.sgl ? 14'sd192 : 14'sd1536);
 
 logic [63:0]        w_q;       // normalised, leading one at bit 63
 logic               w_sticky;
@@ -1188,22 +1205,14 @@ always_ff @(posedge clk) begin
 		den_q    <= 1'b0;
 		top_q    <= top;
 		tc_q     <= 5'd0;
-		if (n_c.int_) begin
-			// integer: the units place goes to bit 0
-			l_q <= int_pos[13] ? 7'd0 : (int_pos > 14'sd65) ? 7'd65 : int_pos[6:0];
-		end
-		else if (tiny & ~n_c.en[B_UE]) begin
+		l_q      <= n_fix ? l_of1 : l_of0;
+		if (~n_c.int_ & tiny & ~n_c.en[B_UE]) begin
 			// denormalise: round at the format's smallest place
 			den_q <= 1'b1;
-			if (n_c.sgl) l_q <= (under > 14'sd25) ? 7'd65 : (7'd40 + under[6:0]);
-			else         l_q <= (under > 14'sd54) ? 7'd65 : (7'd11 + under[6:0]);
-			tc_q  <= (under > 14'sd24) ? 5'd24 : under[4:0];
+			tc_q  <= n_fix ? tc_of1 : tc_of0;
 		end
-		else begin
-			// an enabled underflow delivers the result with a biased exponent
-			l_q   <= n_c.sgl ? 7'd40 : 7'd11;
-			if (tiny) top_q <= top + (n_c.sgl ? 14'sd192 : 14'sd1536);
-		end
+		// an enabled underflow delivers the result with a biased exponent
+		else if (~n_c.int_ & tiny) top_q <= n_fix ? top_up1 : top_up0;
 		// The rounding point fixed (a normal result, or an enabled
 		// underflow's): what the shift would find is a fixed slice of norm,
 		// so round next. Integers and denormals are shifted first (shf_q).
@@ -1355,6 +1364,7 @@ end
 
 assign req_simple = op_simple & ~op_compare;
 assign resp_back  = fin_v;
+assign resp_own   = fin_v ? fin_own : simple_rdy;
 
 // ---- response --------------------------------------------------------------
 // An enabled invalid operation or zero divide leaves the target register and

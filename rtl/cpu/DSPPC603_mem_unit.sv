@@ -112,9 +112,7 @@ typedef struct packed {
 	logic [3:0][7:0] load_select;
 	logic [7:0]  sign_select;
 	logic [3:0]  load_sext;
-	logic [63:0] wdata;
-	logic        conv;
-	logic [31:0] wconv;     // stfs: the double, converted as the descriptor is written
+	logic [63:0] win;       // a store's bytes in a two-word window, placed as it is written
 	logic        tw;        // two words (two_words_of), made as it is written
 } desc_t;
 
@@ -158,33 +156,22 @@ wire [2:0] bus_n = bus_nbytes[2:0];
 wire bus_touch = ((saved ? c.kind : kind) != CK_WORD);
 
 // ---- store: register value to bytes, first byte in bits 31:24 --------------
-// From the descriptor under way, for the cache's lookup cycle (S_RSP0 for
-// the first word, S_RSP1 for the second): the store's data is not in front
-// of the request (the cache takes it a cycle after the grant), and stfs's
-// conversion is made here rather than in EX.
-// stfs's double is converted in EX, from each forwarding source before the
-// choice among them, and written with the descriptor (wconv), so the
-// conversion is not in the cache's lookup cycle and the store does not wait
-// Each descriptor's window is shaped from its own fields; cp only selects
-// the result (it is not in front of the shifts).
-function automatic logic [63:0] store_window(input desc_t d);
-	logic [31:0] w, sb;
-	logic [2:0]  k;
-	w = d.conv ? d.wconv : d.wdata[31:0];
-	k = d.nbytes[2:0];
-	if (d.brev)         sb = (k == 3'd4) ? {w[7:0], w[15:8], w[23:16], w[31:24]}
-	                                     : {w[7:0], w[15:8], 16'd0};
-	else if (d.ljust)   sb = w;
-	else if (k == 3'd1) sb = {w[7:0], 24'd0};
-	else if (k == 3'd2) sb = {w[15:0], 16'd0};
-	else                sb = w;
-	store_window = d.nbytes[3] ? d.wdata : ({sb, 32'd0} >> {d.addr[1:0], 3'b000});
-endfunction
+// The bytes are placed as the descriptor is written (75 MHz: that was in the
+// cache's lookup cycle, in front of the merge into its line); the cache takes
+// them in the cycle after the grant, S_RSP0 for the first word, S_RSP1 for the
+// second. stfs's single comes converted by the caller; it is word-aligned.
+logic [31:0] st_bytes;
+always_comb begin
+	if (brev)                    st_bytes = (nbytes[2:0] == 3'd4) ? {wdata[7:0], wdata[15:8], wdata[23:16], wdata[31:24]}
+	                                                             : {wdata[7:0], wdata[15:8], 16'd0};
+	else if (ljust)              st_bytes = wdata[31:0];
+	else if (nbytes[2:0] == 3'd1) st_bytes = {wdata[7:0], 24'd0};
+	else if (nbytes[2:0] == 3'd2) st_bytes = {wdata[15:0], 16'd0};
+	else                         st_bytes = wdata[31:0];
+end
+wire [63:0] st_window = conv ? {wconv, 32'd0} : nbytes[3] ? wdata : ({st_bytes, 32'd0} >> {addr[1:0], 3'b000});
 
-// the bytes placed in a two-word window
-wire [63:0] wwin0 = store_window(desc[0]);
-wire [63:0] wwin1 = store_window(desc[1]);
-wire [63:0] wwin  = cp ? wwin1 : wwin0;
+wire [63:0] wwin  = cp ? desc[1].win : desc[0].win;
 wire [7:0]  ones  = ~(8'hFF >> bus_n);
 wire [7:0]  bewin = bus_nbytes[3] ? 8'hFF : (ones >> bus_ea[1:0]);
 
@@ -326,9 +313,7 @@ always_ff @(posedge clk) begin
 		desc[wi].load_sext   <= (sext & (nbytes[2:0] == 3'd2) & ~brev & ~ljust) ? 4'b0011 : 4'b0000;
 		desc[wi].brev        <= brev;
 		desc[wi].ljust       <= ljust;
-		desc[wi].wdata       <= wdata;
-		desc[wi].conv        <= conv;
-		desc[wi].wconv       <= wconv;
+		desc[wi].win         <= st_window;
 		desc[wi].tw          <= (kind == CK_WORD) & (nbytes[3] | 3'({1'b0, addr[1:0]} + nbytes[2:0] - 3'd1) >= 3'd4);
 	end
 	if (dbus_rvalid & (state == S_RSP0)) word0_q <= dbus_rdata;

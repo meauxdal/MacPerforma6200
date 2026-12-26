@@ -38,6 +38,7 @@ module DSPPC603_seq
 	input  logic        upd_store,    // it is a store with update, likewise: one operation
 	input  logic        upd_load,     // it is a load with update in one operation (rA not 0, not rD), likewise
 	input  logic [6:0]  xer_count,    // XER byte count, for lswx and stswx
+	input  logic        xer_zero,     // ... it is zero
 	input  logic        take,         // the operation shown is accepted this cycle
 
 	output DSPPC603_pkg::dec_t uop,
@@ -158,7 +159,7 @@ always_comb begin
 	end
 
 	SEQ_STRI, SEQ_STRX: begin
-		if ((dec.seq == SEQ_STRX) && (n_total == 7'd0)) begin
+		if ((dec.seq == SEQ_STRX) && xer_zero) begin
 			// nothing to move
 			uop       = '0;
 			uop.valid = 1'b1;
@@ -211,7 +212,7 @@ always_comb begin
 	SEQ_STWCX:           last = (step != 6'd0);
 	SEQ_MULTI:           last = ((rs + step[4:0]) == 5'd31);
 	SEQ_STRI:            last = (left_b <= 8'd4);
-	SEQ_STRX:            last = (n_total == 7'd0) | ((step != 6'd0) & (left_b <= 8'd4));
+	SEQ_STRX:            last = xer_zero | ((step != 6'd0) & (left_b <= 8'd4));
 	default:             last = 1'b1;
 	endcase
 end
@@ -219,7 +220,7 @@ end
 // the read flags from the decoder's and the step, beside the arms above
 wire   scratch_s = (strx | ldux_rb) & (step != 6'd0);               // the scratch register is A, B an immediate
 wire   upd_s     = (seqk == SEQ_UPDATE) & ~ldux_rb & (step != 6'd0); // rA <- rA + B: no rS, no frS
-assign nop_s     = (seqk == SEQ_STRX) & (n_total == 7'd0);
+assign nop_s     = strx & xer_zero;
 assign cr_op_s   = (seqk == SEQ_STWCX) & (step != 6'd0);
 wire   zero_s    = nop_s | cr_op_s;
 assign ra_rd_s   = ~zero_s & (dec.ra_rd | scratch_s);

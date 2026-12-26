@@ -21,3 +21,13 @@ From the MPC603e User's Manual (`RetroDocs/apple/Motorola/MPC603EUM.pdf`, tables
 | fmr, fneg, fabs, fsel | 3, one a cycle | 2, one every 2 |
 | fadd, fmul, fmadd | 3 (double multiplies 4), one a cycle (double multiplies one every 2) | 6, one a cycle |
 
+## Fits
+
+CPU alone, Quartus 17.0 Lite, 75 MHz constraint. CPI columns: random programs / 603e integer vectors / 603e FP vectors / random FP programs, all without wait states.
+
+| Fit | Commit | Seed | Fmax (100 C / -40 C) | Worst slack | CPI | What it holds, and what was slowest |
+|---|---|---|---|---|---|---|
+| base | 06cf9b1 | 1 | 67.34 / 66.54 | -1.69 | 2.651 / 1.518 / 2.354 / 3.425 | The import. More than 4,000 failing paths in 207 families: an operand through the ALU into CR0, the memory request, the cache's answer, the FPU's handoff, the decoder. |
+| a1 | (part of 3035f81) | 1 | 61.36 / 63.69 | -2.96 | as base | mem_err and ID's registered decode only. Worse, from placement: the same CR0 path went from -1.5 to -3.0. |
+| b1 | 3d332c0 | 1 | 66.31 / 68.16 | -1.75 | 2.632 / 1.544 / 2.386 / 3.840 | CR0, the memory request and the cache's answer are no longer critical. 684 endpoints fail of 17,600. Left: the rotator, and EX's stall into ID's registers. |
+| c3 | 4209aa1 + 18d9071 | 1 | 69.55 / 69.82 | -1.05 | 2.622 / 1.544 / 2.392 / 3.771 | After the registered handshake, stalls, return stack and held requests, one rotator, the next fetch's candidates, and the pipelined FPU. 170 endpoints fail. Left, each a few nets: FEX into the redirect, a shift's mask, cntlzw into CR0, XER's string count into ID, a BAT match, a store's byte placement. |
