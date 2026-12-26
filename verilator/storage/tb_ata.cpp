@@ -167,6 +167,7 @@ struct Bench {
     void read(int cmd, uint32_t lba, int cnt, int mult, bool chs, bool irq,
               int stop_after = -1) {
         int n = cnt ? cnt : 256;
+        if (getenv("TRACE")) fprintf(stderr, "  read %x lba %u n %d\n", cmd, lba, n);
         address(lba, cnt, chs);
         wr(CMD, cmd);
         int step = cmd == 0xc4 ? mult : 1, done = 0;
@@ -190,7 +191,10 @@ struct Bench {
             if (memcmp(b.data(), &model[size_t(lba + done) * 512], k * 512)) {
                 for (int i = 0; i < k * 512; i++)
                     if (b[i] != model[size_t(lba + done) * 512 + i])
+                        {
+                        fprintf(stderr, "sector %u byte %d\n", lba + done, i);
                         fail("read data", b[i], model[size_t(lba + done) * 512 + i]);
+                    }
             }
             checks++;
             done += k;
@@ -204,6 +208,7 @@ struct Bench {
     void write(int cmd, uint32_t lba, int cnt, int mult, bool chs, bool irq,
                int stop_after = -1) {
         int n = cnt ? cnt : 256;
+        if (getenv("TRACE")) fprintf(stderr, "  write %x lba %u n %d\n", cmd, lba, n);
         std::vector<uint8_t> b(size_t(n) * 512);
         for (auto &x : b) x = rng.g();
         address(lba, cnt, chs);
@@ -482,6 +487,9 @@ static void soak(uint64_t seed, int ops) {
             b.eq(b.identify()[59], 0x100 | mult, "multiple setting");
         } else if (k == 3) b.clk(b.rng(20000));
         if (b.rng(12) == 0) stop = b.rng.range(1, n);
+        if (getenv("TRACE"))
+            fprintf(stderr, "@%llu op %d k %d pos %u n %d mult %d chs %d stop %d\n",
+                    (unsigned long long)b.cyc, i, k, pos, n, mult, chs, stop);
         if (b.rng(3) == 0) {
             b.write(multi ? 0xc5 : 0x30, pos, n, mult, chs, irq, stop);
             if (stop >= 0 && !b.pending.empty()) {
@@ -500,7 +508,12 @@ static void soak(uint64_t seed, int ops) {
                 } else { b.wait_idle(); b.wr(CMD, 0x10); }
                 b.wait_idle();
                 if (mult == 0) { mult = 8; b.simple(0xc6, 0, mult); }
-                b.read(0x20, b.rng(b.sectors() - 40), 9, mult, false, true);
+                // A read waits for the write in flight. Keep it off that range:
+                // what reached the image is only worked out below.
+                uint32_t at;
+                do at = b.rng(b.sectors() - 40);
+                while (at + 9 > pos && at < pos + b.pending.size() / 512);
+                b.read(0x20, at, 9, mult, false, true);
                 bool ended = false;
                 for (size_t s = 0; s < b.pending.size() / 512; s++) {
                     size_t a = (pos + s) * 512;
