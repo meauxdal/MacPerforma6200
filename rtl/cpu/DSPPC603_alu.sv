@@ -111,6 +111,10 @@ endfunction
 logic [5:0]  sh_n;       // shift count; bit 5 means "32 or more" for shifts
 logic        rot_right;
 logic [4:0]  rot_n;
+// (an immediate count is ready early; a register's meets it in one level)
+wire         rot_right_e = (ctl.rot_op == ROT_SRW) | (ctl.rot_op == ROT_SRAW);
+wire  [4:0]  rot_n_i     = ctl.sh_reg ? 5'd0 : (ctl.sh ^ {5{rot_right_e}});
+(* keep = "true" *) wire [4:0] rot_n_k = rot_n_i | ({5{ctl.sh_reg}} & (b[4:0] ^ {5{rot_right_e}}));
 logic [31:0] rot_4, rot_16;
 logic [31:0] rot;
 logic [31:0] mask;
@@ -124,7 +128,7 @@ always_comb begin
 	// steps, the extra place in the last (75 MHz: two rotators doubled the
 	// operands' load)
 	rot_right = (ctl.rot_op == ROT_SRW) | (ctl.rot_op == ROT_SRAW);
-	rot_n     = sh_n[4:0] ^ {5{rot_right}};
+	rot_n     = rot_n_k;
 	case (rot_n[1:0])
 		2'd0: rot_4 = a;
 		2'd1: rot_4 = {a[30:0], a[31]};

@@ -67,6 +67,7 @@ module DSPPC603_fpu
 	input  logic        req_valid,
 	output logic        req_ready,
 	input  logic        req_own,     // the requester waits for this request's answer; the others' it always takes at once
+	output logic        pipe_ok,     // req_ready for a request that is no move, compare or req_own's, from registers
 	output logic        req_simple,  // the request presented is answered in its own cycle, from no state: keep presenting it until the answer is taken
 	input  DSPPC603_pkg::fpu_ctl_t ctl,
 	input  logic [63:0] a,           // frA
@@ -1401,6 +1402,7 @@ always_ff @(posedge clk) begin
 	end
 end
 
+assign pipe_ok    = front_ok;
 assign req_simple = op_simple & ~op_compare;
 assign resp_back  = fin_v;
 assign resp_own   = fin_v ? fin_own : simple_rdy;

@@ -1838,7 +1838,7 @@ function automatic exq_t exq_of(input dec_t d);   // (d: ID's operation; the res
 	exq_of.sync   = (id_insn[31:26] == 6'd31) & (id_insn[10:1] == 10'd598);
 	exq_of.simple = (d.unit == UNIT_FPU) & fp_simple_of(d.fc.op);
 	exq_of.elig   = (d.unit == UNIT_FPU) & ~fp_simple_of(d.fc.op) & d.frd_wr & ~id_seq_miss & ~id_fold & ~id_cf &
-	                id_first & id_last;
+	                id_first & id_last & ~(msr[MSR_FE0] | msr[MSR_FE1]);   // (MSR only changes with a redirect)
 	exq_of.pass   = pass_ok_of(d) & (d.unit != UNIT_FPU) & (d.resv == RESV_NONE) & (d.cop == CK_WORD) &
 	                ~((d.unit == UNIT_SYS) & ((d.sys == SYS_MFFS) | (d.sys == SYS_MTFSF) | (d.sys == SYS_MTFSFI) |
 	                                          (d.sys == SYS_MTFSB0) | (d.sys == SYS_MTFSB1) | (d.sys == SYS_MCRFS)));
@@ -1855,7 +1855,7 @@ always_ff @(posedge clk)
 		    (exq.fsys != (ex_dec.fpscr_wr & (ex_dec.unit != UNIT_FPU))) |
 		    (exq.sync != ((ex_insn[31:26] == 6'd31) & (ex_insn[10:1] == 10'd598))) |
 		    (exq.simple != (is_fpu & fp_simple_of(ex_dec.fc.op))) |
-		    (exq.elig != (is_fpu & ex_dec.frd_wr & ~fp_simple_of(ex_dec.fc.op) & ~seq_miss & ~ex_fold & ~ex_cf & ex_first & ex_last)))
+		    (exq.elig != (is_fpu & ex_dec.frd_wr & ~fp_simple_of(ex_dec.fc.op) & ~seq_miss & ~ex_fold & ~ex_cf & ex_first & ex_last & ~fp_trap_on)))
 			$fatal(1, "a decode registered with EX's operation differs from its own");
 		if (exq.bad != (x_isi | x_priv | x_ill | x_fpu))
 			$fatal(1, "the registered reason to drop EX's instruction differs");
@@ -2123,6 +2123,7 @@ wire fp_trap_on = msr[MSR_FE0] | msr[MSR_FE1];   // FP enabled exceptions trap
 // the cycle of its request, before the order FIFO knows it).
 logic ex_fpu_taken;
 logic fpu_req_simple;
+logic fpu_pipe_ok;
 wire  ex_fpu_req = ex_valid & ~x_pre & ~ex_stall & is_fpu & ~ex_fpu_taken;
 // (one that would be queued is not offered while the queue is full or MEM faults)
 wire  fpu_req    = ex_fpu_req & ~(ex_fp_elig & (completion_count[3] | mem_fault));
@@ -2136,8 +2137,15 @@ always_ff @(posedge clk) fpu_flush_q <= fpu_flush & ~reset;
 // it (no redirect can leave with it), the queue with room. Its result,
 // FPSCR effects and CR1 commit at the pop as an operation admitted from ID
 // does; everything behind it then runs in EX, in order with MEM.
-assign ex_fp_elig = (COMPLETION_QUEUE != 0) & ex_valid & exq.elig & ~fp_trap_on & ~x_pre;
-assign completion_push_ex = ex_fp_elig & fpu_req & fpu_ready & ~reset;
+assign ex_fp_elig = (COMPLETION_QUEUE != 0) & ex_valid & exq.elig & ~x_pre;
+// (by the unit's own word for the pipeline, not its ready, which has yet to
+// know whose the request is)
+assign completion_push_ex = ex_fp_elig & ~ex_stall & ~completion_count[3] & ~mem_fault & fpu_pipe_ok & ~reset;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & (completion_push_ex != (ex_fp_elig & fpu_req & fpu_ready)))
+		$fatal(1, "the queue and the FPU disagree on a request");
+/* synthesis translate_on */
 wire fp_commit_ex = ex_fpu_taken | exq.simple;
 /* synthesis translate_off */
 always_ff @(posedge clk)
@@ -2237,6 +2245,7 @@ DSPPC603_fpu #(.OPERAND_REG (FPU_OPERAND_REG)) fpu
 	.req_ready  (fpu_ready),
 	.req_own    (~ex_fp_elig),
 	.req_simple (fpu_req_simple),
+	.pipe_ok    (fpu_pipe_ok),
 	.ctl        (ex_dec.fc),
 	.a          (fop_a),
 	.b          (fop_b),
@@ -2652,15 +2661,16 @@ logic mchk_pend;                 // a data transaction ended in a bus error (mem
 wire irq_mchk = ex_first & mchk_pend;
 // (registered with MSR[EE], which only changes with a redirect: EX is empty in
 // the cycle after one, while these still say what they did)
-logic irq_ext_q, irq_dec_q;
+logic irq_ext_q, irq_dec_q, fpe_q;     // (fpe_q: FEX set while traps are on, which only mtmsr or rfi can make)
 always_ff @(posedge clk) begin
 	irq_ext_q <= msr[MSR_EE] & irq_in & ~reset;
+	fpe_q     <= fpscr[30] & fp_trap_on & ~reset;
 	irq_dec_q <= msr[MSR_EE] & dec_pending & ~irq_in & ~reset;
 end
 wire irq_ext  = ex_first & irq_ext_q;
 wire irq_dec  = ex_first & irq_dec_q;
 wire x_isi    = ex_isi;
-wire fpe_pend = ex_first & fpscr[30] & fp_trap_on;      // FEX was already set when traps were enabled
+wire fpe_pend = ex_first & fpe_q;      // FEX was already set when traps were enabled
 // an SPR the 604 does not have is an illegal instruction in either mode
 // (measured; the manual's "privileged in user mode" is not what the chip does)
 // (decided in ID from the instruction word, beside the decoder, and
@@ -2685,7 +2695,7 @@ end
 wire x_priv   = ex_dec.priv & msr[MSR_PR] & ~x_spr;
 wire x_ill    = ex_ill | x_spr;
 wire x_fpu    = ex_dec.fp_use & ~msr[MSR_FP];
-assign x_pre  = exq.bad | (ex_first & (mchk_pend | irq_ext_q | irq_dec_q | (fpscr[30] & fp_trap_on)));
+assign x_pre  = exq.bad | (ex_first & (mchk_pend | irq_ext_q | irq_dec_q | fpe_q));
 /* synthesis translate_off */
 always_ff @(posedge clk)
 	if (~reset & ex_valid & (x_pre != (irq_mchk | irq_ext | irq_dec | x_isi | fpe_pend | x_priv | x_ill | x_fpu)))
@@ -2976,15 +2986,15 @@ wire [31:0] int_flat = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) |
                        ({32{ex_rs[9]}} & int_clz) | ({32{ex_rs[10]}} & int_exts) |
                        ({32{ex_rs[11]}} & int_mul_lo) | ({32{ex_rs[12]}} & int_mul_hi) | ({32{ex_rs[13]}} & int_div_q);
 // (the rotator, the slowest, meets the rest in the last level)
-(* keep = "true" *) wire [31:0] ex_rot_sel = (exq.shreg ? int_rot_mask : ex_mask_i_q) & {32{ex_rs[8]}};
+(* keep = "true" *) wire [31:0] ex_rot_sel = {32{~completion_pop}} & (exq.shreg ? int_rot_mask : ex_mask_i_q) & {32{ex_rs[8]}};
 (* keep = "true" *) wire [31:0] ex_res_rest = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) | ({32{ex_rs[8]}} & int_rot_fill) |
                        ({32{ex_rs[9]}} & int_clz) | ({32{ex_rs[10]}} & int_exts) |
                        ({32{ex_rs[11]}} & int_mul_lo) | ({32{ex_rs[12]}} & int_mul_hi) | ({32{ex_rs[13]}} & int_div_q) |
                        sys_result | ({32{ex_rs[5]}} & fpu_result[31:0]);
+(* keep = "true" *) wire [31:0] mem_res_rest = completion_pop ? cq_h_value[31:0] : ex_res_rest;
 wire [63:0] mem_result_d = {completion_pop ? cq_h_value[63:32] :
                             ({32{ex_rs[5]}} & fpu_result[63:32]) | ({32{ex_rs[4]}} & 32'hFFF80000),
-                            (completion_pop ? cq_h_value[31:0] : ex_res_rest) |
-                            (int_rot_raw & ex_rot_sel & {32{~completion_pop}})};
+                            mem_res_rest | (int_rot_raw & ex_rot_sel)};
 /* synthesis translate_off */
 wire [63:0] ex_result = {({32{ex_rs[5]}} & fpu_result[63:32]) | ({32{ex_rs[4]}} & 32'hFFF80000),
                          ex_res_rest | (int_rot_raw & ex_rot_sel)};
