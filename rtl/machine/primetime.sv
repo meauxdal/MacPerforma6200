@@ -13,6 +13,7 @@ module primetime #(
     output logic [7:0] pa_out, pb_out,
     input logic cuda_enable, cuda_power_reset,
     output logic cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n,
+    output logic cuda_i2c_scl, cuda_i2c_sda,
     output logic irq,
     input logic [7:0] slots_n, buttons,
     input logic scsi_irq, scsi_drq, sound_irq,
@@ -131,14 +132,21 @@ module primetime #(
     wire tack = !pb_drive[4] || pb_out[4];
     wire use_cuda = WITH_CUDA && cuda_enable;
     if (WITH_CUDA) begin : cuda_host
+        wire sda_release;
         cuda_link cuda (
             .clk, .reset(cuda_power_reset || !cuda_enable), .tip, .tack,
             .via_data_release(!cb2_drive || cb2_out),
             .treq(cuda_treq), .via_clock(cuda_cb1), .via_data(cuda_cb2),
-            .host_reset_n(cuda_host_reset_n)
+            .host_reset_n(cuda_host_reset_n),
+            .i2c_sda_release(sda_release), .i2c_scl(cuda_i2c_scl), .i2c_sda(cuda_i2c_sda)
+        );
+        dfac2_i2c dfac (
+            .clk, .reset(cuda_power_reset || !cuda_enable),
+            .scl(cuda_i2c_scl), .sda(cuda_i2c_sda), .sda_release
         );
     end else begin : no_cuda
         assign {cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n} = 4'b1111;
+        assign {cuda_i2c_scl, cuda_i2c_sda} = 2'b11;
     end
 
     via6522 via1 (

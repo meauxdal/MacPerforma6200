@@ -34,8 +34,15 @@ clock and shares CB2 with VIA1 through the GPIO output enables.
 [The Cuda wrapper](../rtl/machine/cuda_link.sv) uses the 75 MHz fabric
 clock and the donor MCU's fractional clock enable. The reset bench powers
 Cuda independently and waits for it to assert and release host reset before
-starting the PPC. External ADB and I²C devices, persistent storage, and
-runtime system reset and NMI are outside this checkpoint.
+starting the PPC. External ADB devices, persistent storage, and runtime
+system reset and NMI are outside this checkpoint.
+
+Cuda's I²C bus now connects to [the DFAC II register interface](../rtl/machine/dfac2_i2c.sv)
+at 7-bit address `6F`. SDA is pulled low by either device and SCL is
+driven by Cuda. The target uses the Performa 6200CD reset values and
+write masks documented in [MAME's DFAC II model](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/dfac2.cpp).
+This covers the digital register interface with neither audio jack
+connected. Audio processing and the Valkyrie I²C target remain open.
 
 The reset bench prioritizes VIA2 at IPL 2 over VIA1 at IPL 1.
 [Capella's interrupt model](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/capella.cpp)

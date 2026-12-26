@@ -14,11 +14,13 @@ Append `--through-delay` for the [longer handshake test](docs/rom.md).
 Use `--cuda-checkpoint /path/to/cuda341s0788.bin` after the 6200 ROM path
 to run the same startup with Cuda and check the first VIA1 shift.
 Use `--cuda-sync` with both ROMs to check both startup shifts.
+Use `--cuda-dfac` with both ROMs to check the first DFAC II write and
+compare the first return byte on CB2 with what the PPC reads.
 The [donor CPU regression](docs/cpu.md) runs separately.
 
 ## Next milestone
 
-Connect Cuda's I²C bus and verify responses to the startup commands.
+Verify Cuda's complete response packets and connect the Valkyrie I²C target.
 See the [motherboard plan](docs/board.md) for donors.
 
 ## Design decisions

@@ -49,8 +49,40 @@ struct Run {
     }
 };
 
+struct I2cTrace {
+    bool active = false;
+    bool all_acked = true;
+    unsigned bits = 0, byte = 0;
+    std::vector<unsigned> acked;
+
+    bool step(Run &run, unsigned cycle, bool scl, bool sda, bool next_scl, bool next_sda) {
+        if (scl && next_scl && sda != next_sda) {
+            if (!next_sda) {
+                active = true;
+                all_acked = true;
+                bits = byte = 0;
+                acked.clear();
+            } else if (active) {
+                active = false;
+                return all_acked && acked.size() == 3 && acked[0] == 0xde;
+            }
+        } else if (active && !scl && next_scl) {
+            if (bits == 8) {
+                run.log(cycle, "DFAC I2C byte=%02x ACK=%u", byte, unsigned(!next_sda));
+                if (next_sda) all_acked = false;
+                else acked.push_back(byte);
+                bits = byte = 0;
+            } else {
+                byte = (byte << 1) | unsigned(next_sda);
+                ++bits;
+            }
+        }
+        return false;
+    }
+};
+
 static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool cuda,
-                    bool cuda_sync = false, bool irq_test = false) {
+                    bool cuda_sync = false, bool irq_test = false, bool cuda_dfac = false) {
     Vreset_top t;
     Run r;
     Words ram(8u << 18);
@@ -65,6 +97,9 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
     unsigned cuda_edges = 0, cuda_byte = 0;
     bool first_shift = false, second_tack = false, second_treq = false, saw_irq = false;
     bool irq_level_read = false, irq_pending_read = false;
+    bool synced = false, dfac_write = false, return_started = false, reply_finished = false;
+    unsigned reply_edges = 0, reply_byte = 0;
+    I2cTrace i2c;
     const bool long_run = through_delay || cuda;
     t.cuda_enable = cuda;
     t.cuda_power_reset = 1;
@@ -105,7 +140,7 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
         t.cuda_warming = 0;
     }
     t.reset = 0;
-    for (unsigned c = 0; c < (long_run ? 8600000u : 100000u); ++c) {
+    for (unsigned c = 0; c < (cuda_dfac ? 9000000u : long_run ? 8600000u : 100000u); ++c) {
         t.clk = 0;
         t.tb_tick = (c % 8 == 7); // provisional bus/4
         t.bus_ready = t.bus_error = 0;
@@ -134,6 +169,14 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
                     if (addr == 0x50f03e00 && !t.bus_we && !via2_probe)
                         via2_probe = via_probe && via1_writes == 10 && t.bus_rdata == 0xffffffff;
                     if (in_delay && addr == 0x50f00000 && !t.bus_we) ++delay_reads;
+                    if (synced && addr == 0x50f01400)
+                        r.log(c, "DFAC VIA SR %c %02x", t.bus_we ? 'W' : 'R',
+                              (t.bus_we ? t.bus_wdata : t.bus_rdata) >> 24);
+                    if (dfac_write && !return_started && t.bus_we && t.bus_be == 8 &&
+                        addr == 0x50f00000 && !(t.bus_wdata & 0x10000000)) {
+                        return_started = true;
+                        r.log(c, "DFAC return start ORB=%02x", t.bus_wdata >> 24);
+                    }
                     if (cuda && t.bus_be == 8) {
                         if (addr == 0x50f01600 && t.bus_we)
                             cuda_input_mode = ((t.bus_wdata >> 24) & 0x1c) == 0x0c;
@@ -199,8 +242,29 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
         const bool cb1 = t.cuda_cb1;
         const bool sr_active = t.via_sr_active;
         const bool sr_irq = t.via_sr_irq;
+        const bool scl = t.cuda_i2c_scl;
+        const bool sda = t.cuda_i2c_sda;
         t.clk = 1; t.eval();
-        if (second_tack && !treq && t.cuda_treq) {
+        if (synced && i2c.step(r, c, scl, sda, t.cuda_i2c_scl, t.cuda_i2c_sda)) {
+            dfac_write = (i2c.acked[1] == 0x0c && i2c.acked[2] == 0x00);
+            r.log(c, "DFAC I2C write register=%02x data=%02x", i2c.acked[1], i2c.acked[2]);
+        }
+        if (return_started && cuda_input_mode && !reply_finished) {
+            if (!cb1 && t.cuda_cb1) {
+                ++reply_edges;
+                reply_byte = ((reply_byte << 1) | unsigned(t.cuda_cb2)) & 0xff;
+            }
+            if (sr_active && !t.via_sr_active) {
+                reply_finished = reply_edges == 8 && t.via_sr_data == reply_byte;
+                r.log(c, "DFAC return shift: CB1 edges=%u CB2=%02x SR=%02x",
+                      reply_edges, reply_byte, unsigned(t.via_sr_data));
+                if (!reply_finished) {
+                    r.stop = "DFAC return shift mismatch";
+                    break;
+                }
+            }
+        }
+        if (!synced && second_tack && !treq && t.cuda_treq) {
             second_treq = true;
             r.log(c, "%s", "Cuda TREQ rose");
         }
@@ -307,12 +371,21 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
                 break;
             }
         }
-        if (cuda_sync && t.trace_pc == 0x40304a30) {
+        if (cuda_sync && !synced && t.trace_pc == 0x40304a30) {
             r.stop = "Cuda startup synchronization returned success";
             r.ok = first_shift && second_treq && cuda_sr_finished && cuda_ifr_read;
+            if (!cuda_dfac || !r.ok) break;
+            synced = true;
+            r.ok = false;
+            r.stop = "DFAC reply not confirmed";
+        }
+        if (dfac_write && t.trace_pc == 0x40304d90) {
+            r.stop = "DFAC write acknowledged and Cuda return byte sampled";
+            r.ok = reply_finished && t.trace_reg_we &&
+                   t.trace_reg_idx == 10 && t.trace_reg_val == reply_byte;
             break;
         }
-        if (r.retired >= (long_run ? 180000u : 1024u)) {
+        if (r.retired >= (cuda_dfac ? 200000u : long_run ? 180000u : 1024u)) {
             r.stop = "retirement limit";
             break;
         }
@@ -325,7 +398,8 @@ int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
     const bool synthetic = argc == 1;
     const bool through_delay = argc == 3 && std::string(argv[2]) == "--through-delay";
-    const bool cuda_sync = argc == 3 && std::string(argv[2]) == "--cuda-sync";
+    const bool cuda_dfac = argc == 3 && std::string(argv[2]) == "--cuda-dfac";
+    const bool cuda_sync = cuda_dfac || (argc == 3 && std::string(argv[2]) == "--cuda-sync");
     const bool cuda = cuda_sync || (argc == 3 && std::string(argv[2]) == "--cuda-checkpoint");
     Words rom(rom_words);
     if (synthetic) {
@@ -354,8 +428,8 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < bytes.size(); ++i)
             rom[i / 4] = (rom[i / 4] << 8) | bytes[i];
     }
-    const Run a = simulate(rom, synthetic, through_delay, cuda, cuda_sync);
-    const Run b = simulate(rom, synthetic, through_delay, cuda, cuda_sync);
+    const Run a = simulate(rom, synthetic, through_delay, cuda, cuda_sync, false, cuda_dfac);
+    const Run b = simulate(rom, synthetic, through_delay, cuda, cuda_sync, false, cuda_dfac);
     bool same = a.events == b.events && a.stop == b.stop && a.retired == b.retired;
     for (size_t i = 0; i < a.events.size(); ++i)
         if (i < 16 || i + 64 >= a.events.size() ||
@@ -363,6 +437,7 @@ int main(int argc, char **argv) {
             a.events[i].find(" delay ") != std::string::npos ||
             a.events[i].find(" overlay=") != std::string::npos ||
             a.events[i].find(" Cuda ") != std::string::npos ||
+            a.events[i].find(" DFAC ") != std::string::npos ||
             a.events[i].find(" VIA1 ") != std::string::npos)
             std::puts(a.events[i].c_str());
     std::printf("%s stop=%s retired=%u repeat=%s\n", synthetic ? "synthetic" : "firmware",

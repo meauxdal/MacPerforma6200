@@ -3,8 +3,8 @@
 set -euo pipefail
 cd_root=$(cd "$(dirname "$0")/.." && pwd)
 if ! { (( $# <= 1 )) || [[ $# == 2 && $2 == --through-delay ]] ||
-       [[ $# == 3 && ( $2 == --cuda-checkpoint || $2 == --cuda-sync ) ]]; }; then
-    echo "Usage: bash reset.sh [6200.rom [--through-delay | {--cuda-checkpoint|--cuda-sync} cuda341s0788.bin]]" >&2
+       [[ $# == 3 && ( $2 == --cuda-checkpoint || $2 == --cuda-sync || $2 == --cuda-dfac ) ]]; }; then
+    echo "Usage: bash reset.sh [6200.rom [--through-delay | {--cuda-checkpoint|--cuda-sync|--cuda-dfac} cuda341s0788.bin]]" >&2
     exit 2
 fi
 if (( $# )); then
@@ -29,6 +29,8 @@ mkdir -p "$out"
 verilator --lint-only -Wall rtl/machine/capella.sv
 iverilog -g2012 -s tb_capella -o "$out/bus" rtl/machine/capella.sv verilator/tb_capella.sv
 timeout 5s vvp "$out/bus"
+iverilog -g2012 -s tb_dfac2_i2c -o "$out/dfac" rtl/machine/dfac2_i2c.sv verilator/tb_dfac2_i2c.sv
+timeout 5s vvp "$out/dfac"
 
 # Use the same unmodified VIA as the local LC475, without depending on
 # that working tree or adding third-party RTL to the project.
@@ -54,7 +56,7 @@ synthetic_log="$out/synthetic.log"
 if (( $# == 3 )); then
     cuda_sources=$(bash verilator/cuda_sources.sh "$out")
     mapfile -t cuda_rtl <<< "$cuda_sources"
-    cuda_rtl+=(+define+RESET_WITH_CUDA verilator/cuda.vlt rtl/machine/cuda_link.sv)
+    cuda_rtl+=(+define+RESET_WITH_CUDA verilator/cuda.vlt rtl/machine/{cuda_link,dfac2_i2c}.sv)
     obj="$out/obj_cuda"
     build_log="$out/cuda-build.log"
     synthetic_log="$out/cuda-synthetic.log"
@@ -76,6 +78,7 @@ if (( $# )); then
     if (( $# == 2 )); then trace="$out/handshake.log"; limit=90s; mode=("$2"); fi
     if (( $# == 3 )); then trace="$out/cuda.log"; limit=180s; mode=("$2"); fi
     if (( $# == 3 )) && [[ $2 == --cuda-sync ]]; then trace="$out/cuda-sync.log"; fi
+    if (( $# == 3 )) && [[ $2 == --cuda-dfac ]]; then trace="$out/cuda-dfac.log"; limit=220s; fi
     echo "Saving firmware trace in $trace"
     rc=0
     timeout -k 5s "$limit" "$obj/Vreset_top" "$rom" "${mode[@]}" > "$trace" || rc=$?

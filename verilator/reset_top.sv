@@ -14,6 +14,7 @@ module reset_top (
     output logic [7:0] via_pa,
     input logic cuda_enable, cuda_power_reset, cuda_warming,
     output logic cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n,
+    output logic cuda_i2c_scl, cuda_i2c_sda,
     output logic via_sr_active, via_sr_irq,
     output logic [7:0] via_sr_data,
     output logic [31:2] mem_addr,
@@ -65,7 +66,8 @@ module reset_top (
         .selected(via_selected), .ready(via_ready), .error(via_error), .rdata(via_rdata),
         .pa_in(8'h80), .pb_in(8'h08), .ca1(1'b1), .ca2(1'b1), .cb1(1'b1), .cb2(1'b1),
         .pa_out(via_pa), .pb_out(), .cuda_enable, .cuda_power_reset,
-        .cuda_treq, .cuda_cb1, .cuda_cb2, .cuda_host_reset_n, .irq(via_irq),
+        .cuda_treq, .cuda_cb1, .cuda_cb2, .cuda_host_reset_n, .cuda_i2c_scl, .cuda_i2c_sda,
+        .irq(via_irq),
         .slots_n(8'hff), .buttons(8'h00), .scsi_irq(1'b0), .scsi_drq(1'b0),
         .sound_irq(1'b0), .irq2(via_irq2)
     );

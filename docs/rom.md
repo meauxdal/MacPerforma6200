@@ -14,6 +14,7 @@ bash verilator/reset.sh "/path/to/6200.ROM"
 bash verilator/reset.sh "/path/to/6200.ROM" --through-delay
 bash verilator/reset.sh "/path/to/6200.ROM" --cuda-checkpoint "/path/to/cuda341s0788.bin"
 bash verilator/reset.sh "/path/to/6200.ROM" --cuda-sync "/path/to/cuda341s0788.bin"
+bash verilator/reset.sh "/path/to/6200.ROM" --cuda-dfac "/path/to/cuda341s0788.bin"
 ```
 
 The first command tests both bus interfaces and a synthetic PPC program.
@@ -42,6 +43,20 @@ its byte-per-line hex file in the simulation cache.
 host's `F0` port-B write, TREQ returning high, a second byte, and the ROM
 returning success from its synchronization routine. Its trace is
 `~/.cache/mac6200/reset/cuda-sync.log`.
+
+`--cuda-dfac` continues to the ROM's first Cuda I²C command. The DFAC II
+target acknowledges address byte `DE`, register `0C`, and value `00`.
+The test then checks the first return byte at CB2, in the VIA shift
+register, and in the host CPU's read at `40304D90`. Both cold resets
+matched at 182,852 retired instructions and took 180 seconds locally,
+including the build and bench checks. The first return byte was `FF`
+on all three observations, with TIP high and the Cuda data pin released.
+A separate trial with Cuda 2.40 (341S0060) also acknowledged the write
+and produced the same initial `FF` read. A separate synthetic host
+asserted TIP after Cuda's attention shift and received the success
+reply `01 00 22`. The genuine ROM path keeps TIP high here.
+The trace is `~/.cache/mac6200/reset/cuda-dfac.log`
+and the two cold resets have a 220-second wall limit.
 
 | Cuda firmware field | Reference value |
 |---|---|
