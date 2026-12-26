@@ -1,0 +1,43 @@
+# Performa 6200CD firmware bring-up
+
+## Identify the local image
+
+Use an unmodified, user-supplied 4 MiB big-endian dump. Keep firmware and raw instruction traces out of Git. No image was examined during planning.
+
+| Field | Reference value |
+|---|---|
+| Firmware version | `077D.26F1` |
+| Boot identifier | `Boot Cordyceps 6` |
+| Apple checksum | `63ABFD3F` |
+| Whole-file CRC32 | `2F47A6EA` |
+| Whole-file SHA-1 | `0b34d7c692594695b39719c3bf21808985f89f2c` |
+
+[DingusPPC's identity table](https://github.com/dingusdev/dingusppc/blob/82aa59be4a51fd1c891925433d8afe2f6477fb49/machines/romidentity.cpp#L81-L96) associates the ROM with several models. [MAME's ROM definition](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/maccordyceps.cpp#L418-L431) supplies the file hashes. Check size and `Get-FileHash -Algorithm SHA1` before using this baseline. Investigate a mismatch as a possible alternate revision or dump layout.
+
+## First physical decoder
+
+These are emulator-derived test expectations. Hardware confirmation remains open. Use [MAME's PowerPC reset PC](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/devices/cpu/powerpc/ppccom.cpp#L1374) and [6200 map](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/maccordyceps.cpp#L265-L298) to drive the donor's [reset_pc input](https://github.com/danifunker/ApplePippin_MiSTer/blob/28803d10c93b9937a6606fa1f73449a871bb0c1a/rtl/DSPPC603/DSPPC603.sv#L129).
+
+| Physical address | Expected behavior |
+|---|---|
+| `FFF00100` | Reset PC. First instruction comes from ROM byte offset `300100`. |
+| `FF000000–FFFFFFFF`, `40000000–4FFFFFFF` | Both mirror the 4 MiB ROM. Use address bits 21 through 0. |
+| `41000000–410FFFFF` | Read ROM and release the F108 overlay. Check the first subsequent low RAM access. |
+| `51000000–510FFFFF`, `52000000–520FFFFF` | Capella cache data and tag windows respectively, mirrored every 256 KiB. |
+| `53000007/0F/17/1F/27` | Capella reset candidate, control A/B, interrupt acknowledge and inverted IPL. Preserve byte lanes. |
+| `5FFFFFFC` | Board ID. MAME configures `A55A2250` but its header lists `3250` among the 6200 IDs. Verify against firmware branches or hardware. |
+
+The [overlay read tap](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/maccordyceps.cpp#L146-L155) and [F108 implementation](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/f108.cpp#L140-L168) leave low memory unmapped while the overlay is active if F108 has no ROM pointer. Log early low accesses before assuming a Quadra-style ROM at zero.
+
+Give [Capella](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/capella.cpp) priority over broad I/O aliases. Even with L2 acceleration bypassed, retain diagnostic data and tag storage in simulation. Test the control write gates and high/low word replication against observed probes.
+
+## Bounded first trace
+
+1. Test aliases with synthetic address markers. Confirm that `FFF00100`, `FF300100` and `40300100` all return the same big-endian instruction at ROM offset `300100`.
+2. With the identified dump, compare a short reset disassembly to retired PCs and instructions. Log physical transactions separately, including cycle, width, byte enables, direction, data, acknowledgement and overlay changes. Record exceptions with SRR0, SRR1 and MSR.
+3. Stop at the first unimplemented access, unexpected exception, 1,024 retired instructions or 100,000 cycles, whichever comes first. Save the stop reason and last 64 events. Repeat from cold reset and compare. Advance the bound only for an identified next checkpoint.
+4. Compare divergent accesses with the pinned MAME driver. Track the overlay switch, Capella probes and model ID as independent milestones until their ordering is observed.
+
+## Board revision
+
+[Apple's developer note](https://leopard-adc.pepas.com/documentation/Hardware/Developer_Notes/Macintosh_CPUs-PPC_Desktop/PPC_5200_6200.pdf#page=30) describes PrimeTime II. [MAME's driver notes](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/maccordyceps.cpp#L20-L38) report PrimeTime III (343S1189, 16-bit audio) on a measured 6200CD. Prefer III as the working hypothesis. The driver reports Finder boots from ATA disk and SCSI CD but retains the `MACHINE_NOT_WORKING` flag. SCSI hard disk boot remains unverified.
