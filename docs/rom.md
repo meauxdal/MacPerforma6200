@@ -81,3 +81,5 @@ A-10 Attack! 1.1 starts from its CD on A03 as far as its registration dialog.
 More on A03: with "Floppy write" on, a folder made and named on the 1.44 MB floppy was in the image file after Put Away. The machine then stood for three hours and twenty minutes with a menu held open, and still answered and kept the time. Restart from the Finder's Special menu shuts down cleanly and comes back to the Finder. Left to try: Shut Down, CD audio, the serial port, NMI and a PRAM image.
 
 **Build A05 (66.67 MHz, commit b9b9966)** starts to the Finder with all four drives and finishes the benchmarks. It misses setup by 0.688 ns in the CPU at the worst corner, so treat it as a test build; A03 at 60 MHz meets all timing.
+
+**Build A06 (75 MHz, commit 7d69df2)** is the first at the real machine's clock. It starts to the Finder with all four drives and finishes the benchmarks. It misses setup by 2.290 ns at the worst corner, so it is a test build.
