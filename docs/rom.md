@@ -12,6 +12,7 @@ on first use. A clean build took about 29 seconds locally.
 bash verilator/reset.sh
 bash verilator/reset.sh "/path/to/6200.ROM"
 bash verilator/reset.sh "/path/to/6200.ROM" --through-delay
+bash verilator/reset.sh "/path/to/6200.ROM" --cuda-checkpoint "/path/to/cuda341s0788.bin"
 ```
 
 The first command tests both bus interfaces and a synthetic PPC program.
@@ -23,6 +24,29 @@ compare two cold resets and fail on unexpected stops. Logs under
 `~/.cache/mac6200/reset/` include `firmware.log` for the fast run and
 `handshake.log` for the longer run. They retain initial events, early
 device probes, overlay changes, delay counts and the last 64 events.
+
+The Cuda checkpoint runs the 6200 ROM with a firmware-driven HC05 connected
+to VIA1. On a cold start with blank PRAM, Cuda releases host reset after
+about 99 million fabric cycles at 75 MHz. The bench waits for that
+release and then checks for TREQ falling after the host writes `E8`, counts
+eight CB1 rising edges, compares the CB2 byte with the VIA shift register,
+and checks that the host reads the resulting IFR bit 2. Two cold resets
+are compared within a 180-second wall limit. Its trace is
+`~/.cache/mac6200/reset/cuda.log`. The Cuda RTL is pinned to the same LC475
+commit as the VIA and is taken from a sibling `MacLC475_MiSTer` checkout
+on first use. The runner validates the user-supplied Cuda binary and writes
+its byte-per-line hex file in the simulation cache.
+
+| Cuda firmware field | Reference value |
+|---|---|
+| Part and version | `341S0788`, Cuda 2.37 |
+| Size | 4,352 bytes |
+| SHA-1 | `ec23cc6214c472d61b98964928c40589517a3172` |
+
+[MAME's Cuda BIOS table](https://github.com/mamedev/mame/blob/master/src/mame/apple/cuda.cpp#L354-L368)
+lists 2.37 as the default for its V2xx device. The
+[Performa 6200 configuration](https://github.com/mamedev/mame/blob/master/src/mame/apple/maccordyceps.cpp#L310-L357)
+selects 341S0060 (2.40) for that device.
 
 ### Observed on the pinned donor
 
@@ -44,8 +68,13 @@ device probes, overlay changes, delay counts and the last 64 events.
 * The long test counts 84,992 reads in the first delay loop. The ROM
   subsequently writes `E8` to `50F00000` and reads it back at PC
   `40304998` after 176,895 instructions. PB4 (TACK) is low and PB3
-  (TREQ) remains pulled high in the test wrapper. This verifies the
-  host output only. No Cuda reply or CPU interrupt is simulated.
+  (TREQ) remains pulled high in this test mode, isolating the host output.
+* With Cuda 2.37, TREQ fell 4,326 fabric cycles after the acknowledged
+  `E8` write (57.7 µs at 75 MHz). VIA1 captured `FF` from eight CB1
+  rising edges, and the Performa ROM read IFR2 set at PC `403049B4`.
+  Two cold resets matched at 177,276 retired instructions. The run
+  took 164 seconds locally, including the build and legacy bench checks
+  that run before the firmware.
 
 ### Simulation assumptions
 

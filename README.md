@@ -4,19 +4,21 @@ The goal is to boot a 75 MHz PowerPC 603 Macintosh on the DE10-Nano.
 In Verilator the unmodified DSPPC603 runs the 6200 ROM through the
 [Capella bridge](rtl/machine/capella.sv) and [PrimeTime VIA registers](rtl/machine/primetime.sv).
 The ROM initializes both VIAs and drives Cuda TACK low after 176,895
-instructions. Cuda is still disconnected. There is no complete boot,
-Quartus project or hardware timing result.
+instructions in the host-only test. PrimeTime can also connect VIA1 to
+[firmware-driven Cuda](rtl/machine/cuda_link.sv) for the first byte exchange.
+Full boot and hardware timing remain open.
 
 On Linux or WSL run `bash verilator/reset.sh` for the synthetic bus and CPU
 tests. Add the path to a local 077D.26F1 ROM for the fast VIA checkpoint.
 Append `--through-delay` for the [longer handshake test](docs/rom.md).
+Use `--cuda-checkpoint /path/to/cuda341s0788.bin` after the 6200 ROM path
+to run the same startup with Cuda and check the first VIA1 shift.
 The [donor CPU regression](docs/cpu.md) runs separately.
 
 ## Next milestone
 
-Connect Cuda to VIA1. Check the TREQ response to the host's TACK pulse,
-then verify the shift clock, data and interrupt flag. See the
-[motherboard plan](docs/board.md) for donors.
+Route VIA interrupts through Capella and continue through the Cuda startup
+exchange. See the [motherboard plan](docs/board.md) for donors.
 
 ## Design decisions
 

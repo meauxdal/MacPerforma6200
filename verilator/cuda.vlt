@@ -1,0 +1,6 @@
+`verilator_config
+lint_off -rule EOFNEWLINE -file "*/cuda/m68hc05_alu.sv"
+lint_off -rule WIDTHTRUNC -file "*/cuda/cuda_mcu.sv"
+lint_off -rule SYNCASYNCNET -file "*/cuda/cuda_board.sv"
+// GPIO readback goes through the pads; direction bits break the feedback.
+lint_off -rule UNOPTFLAT -file "*/cuda/cuda_board.sv"

@@ -10,6 +10,10 @@ module reset_top (
     output logic via_selected, via_ready, via_error,
     output logic [31:0] via_rdata,
     output logic [7:0] via_pa,
+    input logic cuda_enable, cuda_power_reset, cuda_warming,
+    output logic cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n,
+    output logic via_sr_active, via_sr_irq,
+    output logic [7:0] via_sr_data,
     output logic [31:2] mem_addr,
     output logic [3:0] mem_be,
     output logic mem_we, mem_line,
@@ -22,9 +26,11 @@ module reset_top (
 );
     logic mem_req, mem_ack;
     logic [255:0] mem_wdata, mem_rdata;
+    // The PPC and bridge have already sampled reset before Cuda warmup.
+    wire host_clk = clk && !cuda_warming;
 
     DSPPC603 cpu (
-        .clk, .reset, .reset_pc(32'hfff00100), .ext_irq(1'b0), .tb_tick,
+        .clk(host_clk), .reset, .reset_pc(32'hfff00100), .ext_irq(1'b0), .tb_tick,
         .mem_req, .mem_we, .mem_line, .mem_addr, .mem_be, .mem_wdata,
         .mem_ack, .mem_rdata,
         .snoop_req(1'b0), .snoop_we(1'b0), .snoop_addr('0), .snoop_ack(),
@@ -41,17 +47,27 @@ module reset_top (
     assign srr1 = cpu.srr1;
     assign msr = cpu.msr;
 
-    primetime io (
+`ifdef RESET_WITH_CUDA
+    localparam WITH_CUDA = 1;
+`else
+    localparam WITH_CUDA = 0;
+`endif
+
+    assign via_sr_active = io.via1.sr_active;
+    assign via_sr_irq = io.via1.irq_flags[2];
+    assign via_sr_data = io.via1.shift_reg;
+    primetime #(.WITH_CUDA(WITH_CUDA)) io (
         .clk, .reset, .bus_valid, .bus_we, .bus_addr, .bus_be, .bus_wdata,
         .selected(via_selected), .ready(via_ready), .error(via_error), .rdata(via_rdata),
         .pa_in(8'h80), .pb_in(8'h08), .ca1(1'b1), .ca2(1'b1), .cb1(1'b1), .cb2(1'b1),
-        .pa_out(via_pa), .pb_out(), .irq(),
+        .pa_out(via_pa), .pb_out(), .cuda_enable, .cuda_power_reset,
+        .cuda_treq, .cuda_cb1, .cuda_cb2, .cuda_host_reset_n, .irq(),
         .slots_n(8'hff), .buttons(8'h00), .scsi_irq(1'b0), .scsi_drq(1'b0),
         .sound_irq(1'b0), .irq2()
     );
 
     capella bridge (
-        .clk, .reset, .mem_req, .mem_we, .mem_line, .mem_addr, .mem_be,
+        .clk(host_clk), .reset, .mem_req, .mem_we, .mem_line, .mem_addr, .mem_be,
         .mem_wdata, .mem_ack, .mem_rdata, .fault, .overlay,
         .bus_valid, .bus_we, .bus_addr, .bus_be, .bus_wdata, .bus_rom, .bus_ram,
         .bus_line, .bus_ready(via_selected ? via_ready : bus_ready),

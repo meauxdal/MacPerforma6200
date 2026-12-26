@@ -8,6 +8,8 @@ module tb_primetime;
     wire selected, ready, error, irq;
     wire [31:0] rdata;
     wire [7:0] pa_out, pb_out;
+    logic cuda_enable = 0, cuda_power_reset = 1;
+    wire cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n;
     logic [7:0] slots_n = 8'hff, buttons = 0;
     logic scsi_irq = 0, scsi_drq = 0, sound_irq = 0;
     wire irq2;

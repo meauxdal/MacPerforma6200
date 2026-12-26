@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Run from Linux or WSL. The optional ROM argument is a Linux path.
+# Run from Linux or WSL. ROM arguments are Linux paths.
 set -euo pipefail
 cd_root=$(cd "$(dirname "$0")/.." && pwd)
-if (( $# > 2 )) || [[ $# == 2 && $2 != --through-delay ]]; then
-    echo "Usage: bash reset.sh [6200.rom [--through-delay]]" >&2
+if ! { (( $# <= 1 )) || [[ $# == 2 && $2 == --through-delay ]] ||
+       [[ $# == 3 && $2 == --cuda-checkpoint ]]; }; then
+    echo "Usage: bash reset.sh [6200.rom [--through-delay | --cuda-checkpoint cuda341s0788.bin]]" >&2
     exit 2
 fi
 if (( $# )); then
@@ -11,6 +12,14 @@ if (( $# )); then
     if [[ ! -f $rom || $(stat -c %s "$rom") != 4194304 ||
           $(sha1sum < "$rom") != '0b34d7c692594695b39719c3bf21808985f89f2c  -' ]]; then
         echo "Expected the 4 MiB 077D.26F1 image documented in docs/rom.md" >&2
+        exit 2
+    fi
+fi
+if (( $# == 3 )); then
+    cuda_bin=$(realpath -- "$3")
+    if [[ ! -f $cuda_bin || $(stat -c %s "$cuda_bin") != 4352 ||
+          $(sha1sum < "$cuda_bin") != 'ec23cc6214c472d61b98964928c40589517a3172  -' ]]; then
+        echo "Expected the 4352-byte Cuda 2.37 (341S0788) image documented in docs/rom.md" >&2
         exit 2
     fi
 fi
@@ -38,20 +47,37 @@ timeout 5s vvp "$out/via"
 
 cpu=$(bash verilator/baseline.sh source)
 mapfile -t rtl < <(grep -o 'DSPPC603[A-Za-z0-9_]*\.sv' "$cpu/DSPPC603.qip")
+cuda_rtl=()
+obj="$out/obj"
+build_log="$out/build.log"
+synthetic_log="$out/synthetic.log"
+if (( $# == 3 )); then
+    cuda_sources=$(bash verilator/cuda_sources.sh "$out")
+    mapfile -t cuda_rtl <<< "$cuda_sources"
+    cuda_rtl+=(+define+RESET_WITH_CUDA verilator/cuda.vlt rtl/machine/cuda_link.sv)
+    obj="$out/obj_cuda"
+    build_log="$out/cuda-build.log"
+    synthetic_log="$out/cuda-synthetic.log"
+    od -v -An -tx1 "$cuda_bin" | awk '{ for (i = 1; i <= NF; ++i) print $i }' > "$out/cuda341s0788.hex"
+fi
 echo "Building reset bench in $out"
 timeout -k 5s 120s verilator --cc --exe --build -j 2 -fno-case -Wall \
     -Wno-PINCONNECTEMPTY -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-SYMRSVDWORD \
-    -Wno-DECLFILENAME --top-module reset_top --Mdir "$out/obj" -CFLAGS "-std=c++17" \
-    "${rtl[@]/#/$cpu/}" "$via" rtl/machine/{primetime,capella}.sv verilator/reset_top.sv "$PWD/verilator/reset.cpp" \
-    > "$out/build.log" 2>&1 || { rc=$?; tail -20 "$out/build.log"; exit "$rc"; }
-timeout 10s "$out/obj/Vreset_top" | tee "$out/synthetic.log"
+    -Wno-DECLFILENAME --top-module reset_top --Mdir "$obj" -CFLAGS "-std=c++17" \
+    "${rtl[@]/#/$cpu/}" "$via" rtl/machine/{primetime,capella}.sv "${cuda_rtl[@]}" \
+    verilator/reset_top.sv "$PWD/verilator/reset.cpp" \
+    > "$build_log" 2>&1 || { rc=$?; tail -20 "$build_log"; exit "$rc"; }
+cd "$out"
+timeout 10s "$obj/Vreset_top" | tee "$synthetic_log"
 if (( $# )); then
     trace="$out/firmware.log"
     limit=15s
-    if (( $# == 2 )); then trace="$out/handshake.log"; limit=90s; fi
+    mode=()
+    if (( $# == 2 )); then trace="$out/handshake.log"; limit=90s; mode=("$2"); fi
+    if (( $# == 3 )); then trace="$out/cuda.log"; limit=180s; mode=("$2"); fi
     echo "Saving firmware trace in $trace"
     rc=0
-    timeout -k 5s "$limit" "$out/obj/Vreset_top" "$rom" "${@:2}" > "$trace" || rc=$?
+    timeout -k 5s "$limit" "$obj/Vreset_top" "$rom" "${mode[@]}" > "$trace" || rc=$?
     tail -1 "$trace"
     exit "$rc"
 fi

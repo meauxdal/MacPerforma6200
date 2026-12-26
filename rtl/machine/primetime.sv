@@ -1,5 +1,7 @@
 // PrimeTime III VIA windows. Capella holds the beat through ready.
-module primetime (
+module primetime #(
+    parameter WITH_CUDA = 0
+) (
     input logic clk, reset,
     input logic bus_valid, bus_we,
     input logic [31:0] bus_addr, bus_wdata,
@@ -9,6 +11,8 @@ module primetime (
     input logic [7:0] pa_in, pb_in,
     input logic ca1, ca2, cb1, cb2,
     output logic [7:0] pa_out, pb_out,
+    input logic cuda_enable, cuda_power_reset,
+    output logic cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n,
     output logic irq,
     input logic [7:0] slots_n, buttons,
     input logic scsi_irq, scsi_drq, sound_irq,
@@ -116,14 +120,32 @@ module primetime (
         endcase
     end
 
+    wire [7:0] pb_drive;
+    wire cb2_out, cb2_drive;
+    wire tip = !pb_drive[5] || pb_out[5];
+    wire tack = !pb_drive[4] || pb_out[4];
+    wire use_cuda = WITH_CUDA && cuda_enable;
+    if (WITH_CUDA) begin : cuda_host
+        cuda_link cuda (
+            .clk, .reset(cuda_power_reset || !cuda_enable), .tip, .tack,
+            .via_data_release(!cb2_drive || cb2_out),
+            .treq(cuda_treq), .via_clock(cuda_cb1), .via_data(cuda_cb2),
+            .host_reset_n(cuda_host_reset_n)
+        );
+    end else begin : no_cuda
+        assign {cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n} = 4'b1111;
+    end
+
     via6522 via1 (
         .clock(clk), .reset, .rising, .falling, .timer_tick(falling),
         .addr(bus_addr[12:9]), .wen(via_write), .ren(via_read),
         .data_in(din), .data_out(dout), .phi2_ref(),
         .port_a_i(pa_in), .port_a_o(pa_out), .port_a_t(),
-        .port_b_i(pb_in), .port_b_o(pb_out), .port_b_t(),
+        .port_b_i(use_cuda ? {pb_in[7:6], tip, tack, cuda_treq, pb_in[2:0]} : pb_in),
+        .port_b_o(pb_out), .port_b_t(pb_drive),
         .ca1_i(ca1), .ca2_i(ca2), .ca2_o(), .ca2_t(),
-        .cb1_i(cb1), .cb1_o(), .cb1_t(), .cb2_i(cb2), .cb2_o(), .cb2_t(),
+        .cb1_i(use_cuda ? cuda_cb1 : cb1), .cb1_o(), .cb1_t(),
+        .cb2_i(use_cuda ? cuda_cb2 : cb2), .cb2_o(cb2_out), .cb2_t(cb2_drive),
         .ca2_lvl_i(1'b0), .cb2_lvl_i(1'b0), .irq, .dbg_irq_state(),
         .sr_active(), .sr_ext_complete(1'b0), .sr_ext_load(1'b0), .sr_ext_data(8'd0)
     );

@@ -24,8 +24,17 @@ and [PrimeTime wiring](https://github.com/mamedev/mame/blob/163c0f30944484b86896
 It responds independently of E. The bench checks the volume-down reset
 latch, interrupt enable masks, simultaneous slot and SCSI events, and a
 sound edge concurrent with flag clearing. Exact device timing and IRQ
-delivery to the CPU remain open. The reset wrapper holds VIA1 inputs
+delivery to the CPU remain open. The legacy reset modes hold VIA1 inputs
 at PA=`80`, PB=`08`, handshake pins high, and VIA2 sources idle.
+
+With Cuda enabled, VIA1 PB3 reads TREQ and PB4/PB5 drive TACK/TIP,
+with undriven host outputs pulled high. Cuda drives the external CB1
+clock and shares CB2 with VIA1 through the GPIO output enables.
+[The Cuda wrapper](../rtl/machine/cuda_link.sv) uses the 75 MHz fabric
+clock and the donor MCU's fractional clock enable. The reset bench powers
+Cuda independently and waits for it to assert and release host reset before
+starting the PPC. External ADB and I²C devices, persistent storage, and
+runtime system reset and NMI are outside this checkpoint.
 
 ## Transaction boundary
 
