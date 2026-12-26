@@ -1,0 +1,6 @@
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) valkyrie_regs.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) valkyrie_clkgen.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) valkyrie_vram.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) valkyrie_beam.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) valkyrie_dot_clock.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) valkyrie.sv]
