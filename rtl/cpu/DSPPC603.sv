@@ -1836,6 +1836,8 @@ function automatic logic sum_is(input logic [31:0] a, input logic [31:0] b, inpu
 	c = (a & b) | ((a | b) & ~k);
 	sum_is = ((a ^ b ^ k) == {c[30:0], 1'b0});
 endfunction
+wire id_rot2 = ~(seq_nop | seq_cr_op) & (id_dec.unit == UNIT_ALU) & (id_dec.ic.alu_op == ALU_ROT) & id_dec.ic.sh_reg;
+wire id_2nd  = id_rot2 | (id_uop.trap | (id_uop.str_bytes != 7'd0) | srin_of(id_uop)) | (id_uop.fpscr_wr & (id_uop.unit != UNIT_FPU));
 wire [31:0] id_br_base = id_dec.br_aa ? 32'd0 : id_pc;
 function automatic exq_t exq_of(input dec_t d);   // (d: ID's operation; the rest is the instruction's)
 	exq_of.is_int = (d.unit == UNIT_ALU) | (d.unit == UNIT_MUL) | (d.unit == UNIT_DIV);
@@ -2021,8 +2023,9 @@ wire ex_sync = exq.sync;
 // there, unless it left)
 logic ld_new_q, ld_own_q;
 wire  ld_dep = ld_new_q | (ld_own_q & ~mem_own_left_q);
+wire ex_wait_wb   = wb_fden & wb_valid & (fq_fa_wb | fq_fb_wb | fq_fc_wb);
 wire ex_stall_ops = completion_dependency | mo_dep | ld_dep | (ex_sync & dc_posted) |
-                    (wb_fden & wb_valid & (fq_fa_wb | fq_fb_wb | fq_fc_wb));
+                    ex_wait_wb;
 /* synthesis translate_off */
 always_ff @(posedge clk)
 	if (~reset & ex_valid & (ld_dep != (mem_load & (fa_ld | fb_ld | fc_ld | ffa_mem | ffb_mem | ffc_mem))))
@@ -2235,7 +2238,18 @@ always_ff @(posedge clk) begin
 		$fatal(1, "the held rotator result differs from the rotator's");
 end
 /* synthesis translate_on */
-assign ex_stall = ex_stall_ops | (fsys_chk & ~fsys_held) | (slow_chk & ~slow_held) | (rot_chk & ~rot_held) | ea_fwd;
+// (75 MHz: the first of an operation's two cycles is one register, and so is
+// each kind of wait for what is in MEM, a load's data or an address made there)
+logic ex_1st_q;                 // the operation takes two cycles and is in its first
+logic wait_new_q, wait_own_q;   // ld_dep or ea_fwd: on what just moved into MEM, on what was there and may have left
+assign ex_stall = completion_dependency | mo_dep | ex_wait_wb | (ex_sync & dc_posted) |
+                  wait_new_q | (wait_own_q & ~mem_own_left_q) | ex_1st_q;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid & (ex_stall != (ex_stall_ops | (fsys_chk & ~fsys_held) | (slow_chk & ~slow_held) |
+	                                      (rot_chk & ~rot_held) | (ea_wait & ~ea_held))))
+		$fatal(1, "EX's registered waits differ from their reasons");
+/* synthesis translate_on */
 
 DSPPC603_fpu #(.OPERAND_REG (FPU_OPERAND_REG)) fpu
 (
@@ -2731,7 +2745,8 @@ wire [31:0] ea_sum  = ea_a + ea_b;
 logic       ea_held;
 // (what left MEM, fq_kill, is in WB now)
 wire        ea_wait = (ex_dec.mem_rd | ex_dec.mem_wr) & ~fq_kill & (fq_a_mem_r | fq_a_upd_r | fq_b_mem_r | fq_b_upd_r);
-wire        ea_fwd  = ea_wait & ~ea_held;
+logic       ea_new_q, ea_own_q;
+wire        ea_fwd  = ea_new_q | (ea_own_q & ~mem_own_left_q);
 wire [31:0] ex_ea   = ex_zero ? {ea_sum[31:5], 5'b00000} : ea_sum;
 /* synthesis translate_off */
 always_ff @(posedge clk)
@@ -3159,16 +3174,25 @@ function automatic logic [4:0] dep_sel(input dec_t d);   // {older slot: pop, EX
 	dep_sel = {|(old_mem & ~mem_mask(c_pop, 3'd0)), |(old_mem & ~mem_mask(c_ex, u_ex)), |(old_mo & ~mem_mask(c_mem, u_mem)),
 	           ex_dec.mem_rd & (|c_ex), mem_load & (|c_mem)};
 endfunction
+wire [14:0] fwd_sel_ex = fwd_sel(ex_dec, 1'b0);
 wire [4:0] dep_sel_id = dep_sel(id_uop_f), dep_sel_ex = dep_sel(ex_dec);
 wire [4:0] dep_sel_nx = id_to_ex ? dep_sel_id : dep_sel_ex;
 logic mo_dep_q;
+// (an access whose A or B is made in MEM: once its operands are captured, no more)
+wire id_ea_nx = (id_uop_f.mem_rd | id_uop_f.mem_wr) & (|{fwd_sel_id[14:13], fwd_sel_id[2:1]});
+wire ex_ea_nx = (ex_dec.mem_rd | ex_dec.mem_wr) & (|{fwd_sel_ex[14:13], fwd_sel_ex[2:1]}) &
+                ~(ea_held | (ea_fwd & ~ex_stall_ops));
+wire ea_nx    = id_to_ex ? id_ea_nx : ex_ea_nx;
 always_ff @(posedge clk) begin
+	ea_new_q   <= mem_payload_take & ea_nx;
+	ea_own_q   <= ~mem_take & ea_nx;
+	wait_new_q <= mem_payload_take & (ea_nx | dep_sel_nx[1]);
+	wait_own_q <= ~mem_take & (ea_nx | dep_sel_nx[0]);
 	mo_dep_q <= mem_take ? (completion_pop ? dep_sel_nx[4] : dep_sel_nx[3]) : dep_sel_nx[2];
 	ld_new_q <= mem_take & ~completion_pop & dep_sel_nx[1];
 	ld_own_q <= ~mem_take & dep_sel_nx[0];
 end
 assign mo_dep = mo_valid & mo_dep_q;
-wire [14:0] fwd_sel_ex = fwd_sel(ex_dec, 1'b0);
 always_ff @(posedge clk)
 	{fq_a_mem_r, fq_b_mem_r, fq_c_mem_r, fq_fa_mem_r, fq_fb_mem_r, fq_fc_mem_r,
 	 fq_a_wb, fq_b_wb, fq_c_wb, fq_fa_wb, fq_fb_wb, fq_fc_wb,
@@ -3243,7 +3267,10 @@ always_ff @(posedge clk) begin
 	else if (slow_chk & ~ex_stall_ops) slow_held <= 1'b1;
 	if (ex_leave | id_to_ex | reset) rot_held <= 1'b0;
 	else if (rot_chk & ~ex_stall_ops) rot_held <= 1'b1;
-	if (rot_chk & ~rot_held) rot_res_q <= int_rot;
+	if (ex_1st_q) rot_res_q <= int_rot;
+	if (id_to_ex) ex_1st_q <= id_2nd;
+	else if (~ex_stall_ops & (~exq.fsys | ex_order_ready)) ex_1st_q <= 1'b0;
+	if (reset) ex_1st_q <= 1'b0;
 	rot_ca_q <= int_ca;
 	if (ex_leave | id_to_ex | reset) ea_held <= 1'b0;
 	else if (ea_wait & ~ex_stall_ops) ea_held <= 1'b1;
@@ -3263,7 +3290,7 @@ always_ff @(posedge clk) begin
 		ex_x_spr_q   <= id_x_spr;
 		ex_spr_sel   <= spr_sel_of(id_spr_n);
 		ex_rs        <= (seq_nop | seq_cr_op) ? '0 : rs_of(id_dec);
-		ex_rot_chk_q <= ~(seq_nop | seq_cr_op) & (id_dec.unit == UNIT_ALU) & (id_dec.ic.alu_op == ALU_ROT) & id_dec.ic.sh_reg;
+		ex_rot_chk_q <= id_rot2;
 		ex_rot_n_q    <= id_rot_sr ? (5'd0 - id_dec.ic.sh) : id_dec.ic.sh;
 		ex_mask_i_q   <= id_rot_sr ? id_mask_sr : id_mask_rl;
 		ex_mask_rot_q <= id_rot_sr ? id_mask_sr_rot : id_mask_rl_rot;
