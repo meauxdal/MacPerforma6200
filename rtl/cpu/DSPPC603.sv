@@ -785,7 +785,6 @@ wire [BTB_SET_BITS-1:0] btb_seq_idx = btb_index(ex_seq);
 // choosing among the indices rather than among the addresses: the BTB's
 // and ITT's read-ahead from the RAMs' compares is the fetch's loop)
 (* keep = "true" *) logic [BTB_SET_BITS-1:0] btb_ahead_idx;
-logic [BTB_SET_BITS-1:0] btb_pred_idx;
 // The redirect's row is read as soon as the operation in EX is known to
 // go elsewhere, not only in the cycle it leaves (ex_leave waits for MEM's
 // room, the cache's answer, and was in front of the RAMs' address): the
@@ -949,13 +948,13 @@ always_ff @(posedge clk) begin
 end
 // Whether the row read at this edge is the row written: the candidates
 // compared in parallel, the late grant/redirect control only selects.
-wire [BTB_SET_BITS-1:0] btb_next_idx = btb_pred_idx;
-(* keep = "true" *) wire btb_write_current = (bw_idx == btb_idx);
-(* keep = "true" *) wire btb_write_next = (bw_idx == btb_next_idx);
+// (the next row of each way's hit and of none compared beside the tags)
+(* keep = "true" *) wire [1:0] btb_write_way = {bw_idx == pred_w_idx[1], bw_idx == pred_w_idx[0]};
+(* keep = "true" *) wire btb_write_none = (bw_idx == pred_n_idx);
 (* keep = "true" *) wire btb_write_tgt = (bw_idx == btb_tgt_idx);
 (* keep = "true" *) wire btb_write_seq = (bw_idx == btb_seq_idx);
 wire btb_write_read = btb_rd_redir ? (br_taken ? btb_write_tgt : btb_write_seq) :
-                      ahead_go ? btb_write_next : btb_write_current;
+                      btb_hit0 ? btb_write_way[0] : btb_hit1 ? btb_write_way[1] : btb_write_none;
 
 always_ff @(posedge clk) begin
 	// Read the predicted next set alongside the next fetch address, or the
@@ -1093,7 +1092,6 @@ logic [1:0][BTB_SET_BITS-1:0] pred_w_idx;
 logic [1:0][11:0] pred_w_ittx;
 wire [BTB_SET_BITS-1:0] pred_n_idx = ahead_go ? btb_index(pc_f4) : btb_idx;
 assign btb_ahead_idx = btb_hit0 ? pred_w_idx[0] : btb_hit1 ? pred_w_idx[1] : pred_n_idx;
-assign btb_pred_idx = btb_ahead_idx;      // (used where ahead_go is set)
 // (the history is folded into every candidate, from registers, before the
 // choice behind the BTB's compare: 2026-10-13, at 110 MHz)
 wire [11:0] itt_hm = itt_spec_h & 12'((ITT_N - 1));
@@ -2725,8 +2723,10 @@ wire        ex_zero = (ex_dec.cop == CK_ZERO);
 // (ea_fwd: one cycle after WB's forward, two after MEM's; the held operands
 // capture the forwarded values); checked against the unit's sum below.
 // WB's result alone is forwarded: a load's data, to the address it makes.)
-wire [31:0] ea_a    = (fa_wb & ~ea_held) ? wb_result[31:0] : ex_a;
-wire [31:0] ea_b    = (fb_wb & ~ea_held) ? wb_result[31:0] : ex_b;
+// (by the registered select alone: if what it names is not in WB, wb_valid, it
+// is still in MEM and the access waits, ld_dep, mo_dep or ea_wait)
+wire [31:0] ea_a    = (fq_a_wb & ~ea_held) ? wb_result[31:0] : ex_a;
+wire [31:0] ea_b    = (fq_b_wb & ~ea_held) ? wb_result[31:0] : ex_b;
 wire [31:0] ea_sum  = ea_a + ea_b;
 // (a value forwarded from MEM is captured in the waiting cycle as WB's is,
 // so either costs one cycle: ea_held)
@@ -3061,7 +3061,7 @@ wire        ex_rd_wr  = ex_dec.rd_wr | (ex_dec.frd_wr & (~is_fpu | fpu_result_we
 // WB gets the oldest MEM operation if it leaves. The operation in EX next
 // cycle is ID's if it moves, else EX's own. (When neither, EX is empty or
 // cancelled and the selects are unused.)
-wire       fwd_wb_v    = mo_valid ? mo_rd_wr : mem_rd_wr;   // (if it leaves: wb_valid, at the use)
+wire       fwd_wb_v    = mo_valid ? mo_rd_wr : (mem_valid & mem_rd_wr);   // (if it leaves: wb_valid, at the use)
 wire [6:0] fwd_wb_rd   = mo_valid ? mo_rd : mem_rd;
 // Every candidate is compared from registers, for both operations EX can
 // hold next (ID's and its own); the late signals (EX leaving, MEM taking,
@@ -3432,6 +3432,13 @@ end
 // ============================================================================
 logic        mu_resp;
 logic        mu_resp_hit, mu_resp_miss;
+// little-endian mode: a load or store's address munged by its size
+wire [2:0] le_data = ~le_on | (ex_dec.cop != CK_WORD) ? 3'b000 :
+                     (ex_dec.mem_n == 4'd1) ? 3'b111 :
+                     (ex_dec.mem_n == 4'd2) ? 3'b110 :
+                     (ex_dec.mem_n == 4'd4) ? 3'b100 : 3'b000;
+// a store's place in its word, apart from the whole address it is part of
+(* keep = "true" *) wire [1:0] st_off = (ea_a[1:0] + ea_b[1:0]) ^ le_data[1:0];
 logic        mu_held_same, mu_held_is_next, mu_held_is_1;
 logic [19:0] mu_held_page0, mu_held_page1, mu_held_page_next;
 logic        mu_req_dir, mu_req_held, mu_rv_hit, mu_rv_miss;
@@ -3445,11 +3452,6 @@ logic        mu_rden;
 logic [31:0] mu_dsisr;
 logic [31:0] mu_dar;
 logic [31:0] mu_ea;
-// little-endian mode: a load or store's address munged by its size
-wire [2:0] le_data = ~le_on | (ex_dec.cop != CK_WORD) ? 3'b000 :
-                     (ex_dec.mem_n == 4'd1) ? 3'b111 :
-                     (ex_dec.mem_n == 4'd2) ? 3'b110 :
-                     (ex_dec.mem_n == 4'd4) ? 3'b100 : 3'b000;
 logic        mu_direct;      // the memory unit passes EX's effective address straight through
 logic [29:0] mu_addr_held;   // ... and its address otherwise, from its registers
 
@@ -3469,6 +3471,7 @@ DSPPC603_mem_unit #(.WAYS (CACHE_WAYS)) mem_unit
 	.brev        (ex_dec.mem_brev),
 	.ljust       (ex_dec.mem_ljust),
 	.wdata       (fop_b),
+	.st_off      (st_off),
 	.wdata_w     (ex_dec.mem_fp ? fop_b[31:0] : op_c),
 	.conv        (ex_wconv),
 	.wconv       (ex_wconv_word),

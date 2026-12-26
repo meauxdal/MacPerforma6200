@@ -51,6 +51,7 @@ module DSPPC603_mem_unit
 	input  logic        ljust,       // string: bytes at the top of the register
 	input  logic [63:0] wdata,       // value to store, 8 bytes
 	input  logic [31:0] wdata_w,     // ... fewer
+	input  logic [1:0]  st_off,      // addr[1:0], for the store's placement
 	input  logic        conv,        // ... a double to store as a single (stfs)
 	input  logic [31:0] wconv,       // ... that single (converted by the caller)
 	output logic        req_ready,
@@ -174,7 +175,11 @@ always_comb begin
 	else if (nbytes[2:0] == 3'd2) st_bytes = {wdata_w[15:0], 16'd0};
 	else                         st_bytes = wdata_w;
 end
-wire [63:0] st_window = conv ? {wconv, 32'd0} : nbytes[3] ? wdata : ({st_bytes, 32'd0} >> {addr[1:0], 3'b000});
+wire [63:0] st_window = conv ? {wconv, 32'd0} : nbytes[3] ? wdata : ({st_bytes, 32'd0} >> {st_off, 3'b000});
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & req_valid & (kind == CK_WORD) & (st_off != addr[1:0])) $fatal(1, "a store's place differs from its address");
+/* synthesis translate_on */
 
 wire [63:0] wwin  = cp ? desc[1].win : desc[0].win;
 wire [7:0]  ones  = ~(8'hFF >> bus_n);
