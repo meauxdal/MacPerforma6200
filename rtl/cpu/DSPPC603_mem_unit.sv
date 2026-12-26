@@ -69,7 +69,7 @@ module DSPPC603_mem_unit
 	output logic        dbus_we,
 	output DSPPC603_pkg::ck_t dbus_kind,
 	output logic [29:0] dbus_addr,
-	output logic [31:0] dbus_ea,     // original byte address of this bus operation
+	output logic [31:0] dbus_ea,     // original byte address of a held bus operation
 	output logic        dbus_direct, // dbus_addr is addr itself (this cycle's request, passed through)
 	output logic [29:0] dbus_addr_held, // dbus_addr when it is not: from the descriptor's registers only
 	output logic [3:0]  dbus_be,
@@ -196,7 +196,7 @@ end
 /* synthesis translate_on */
 assign dbus_we    = saved ? c.we : we;
 assign dbus_kind  = saved ? c.kind : kind;
-assign dbus_ea    = bus_ea;
+assign dbus_ea    = c.addr;
 assign dbus_direct = ~(saved | ahead_second | ahead_wait);
 assign dbus_addr_held = ahead_wait ? desc[~cp].addr[31:2] : (second | ahead_second) ? c.next_word : c.addr[31:2];
 assign dbus_addr  = dbus_direct ? addr[31:2] : dbus_addr_held;

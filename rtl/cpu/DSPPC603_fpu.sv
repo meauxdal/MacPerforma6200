@@ -1018,7 +1018,10 @@ wire op_compare = (ictl.op == FPU_CMPU) | (ictl.op == FPU_CMPO);
 // a request arrives: the front is free, or its first stage moves on now. A
 // move or select (answered from no state) and a compare wait until nothing
 // is under way.
-wire st1      = (fstate == F_MUL1) | (fstate == F_ALGN);
+// (a denormal operand, found behind the requester's forwarding, sends the
+// operation to the normaliser from its first state, a cycle later: pre_q)
+logic pre_q;
+wire st1      = ((fstate == F_MUL1) | (fstate == F_ALGN)) & ~pre_q;
 wire front_ok = (fstate == F_IDLE) | (st1 & ~hold);
 // ... and so does any operation the requester waits for itself, which can then
 // be flushed with the whole unit
@@ -1035,7 +1038,7 @@ wire  hand_sp  = sp_any & empty;                     // straight to the answer
 wire  sp_found = sp_any & ~empty;                    // in its turn
 
 // what enters each stage as the pipeline moves
-wire algn_a  = (fstate == F_ALGN) & ~v_m;            // the front's fadd straight into A
+wire algn_a  = (fstate == F_ALGN) & ~pre_q & ~v_m;            // the front's fadd straight into A
 wire m_to_n  = v_m & m_alone & ~v_a;                 // M's product straight into N
 wire div_n   = (fstate == F_DIV) & (d_cnt == 5'd0) & ~sp_check & ~v_m & ~v_a;
 // results that go to the answer without the pipeline, once it is empty
@@ -1104,6 +1107,10 @@ always_ff @(posedge clk) begin
 	F_SPEC: if (~hold) fstate <= F_IDLE;
 	default: ;
 	endcase
+	if (pre_q) begin
+		pre_q  <= 1'b0;
+		fstate <= F_PREA;
+	end
 	if (hand_cmp | hand_rsq | (hand_sp & ~st1)) fstate <= F_IDLE;
 
 	// The special results: of an operation that enters the pipeline now, in
@@ -1330,11 +1337,12 @@ always_ff @(posedge clk) begin
 		f_rsq     <= op_rsq;
 		pre_phase <= 1'b0;
 		sp_check  <= start;
+		pre_q     <= 1'b0;
 		fstate    <= F_IDLE;
 		if (take & op_compare) fstate <= F_OPND;
 		if (start) begin
-			if (need_pre)    fstate <= F_PREA;
-			else if (op_div) fstate <= F_DIV0;
+			pre_q <= need_pre;
+			if (op_div) fstate <= F_DIV0;
 			else if (op_rsq) fstate <= F_RSQ;
 			else if ((ictl.op == FPU_ADD) | (ictl.op == FPU_SUB)) fstate <= F_ALGN;
 			else             fstate <= F_MUL1;
@@ -1392,6 +1400,7 @@ always_ff @(posedge clk) begin
 		own_in   <= 1'b0;
 		fstate   <= F_IDLE;
 		sp_check <= 1'b0;
+		pre_q    <= 1'b0;
 		spx_v    <= 1'b0;
 		sp_w     <= 2'd0;
 		sp_r     <= 2'd0;

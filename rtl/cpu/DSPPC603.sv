@@ -2835,8 +2835,16 @@ wire  stwcx_store = (ex_dec.resv == RESV_STORE) & resv_valid;
 assign ex_mem_access = ex_dec.mem_rd | (ex_dec.mem_wr & ((ex_dec.resv != RESV_STORE) | stwcx_store));
 
 logic [31:0] cr_next;
+// tlbie reaches the TLBs a cycle after it leaves EX: it refetches, and nothing
+// is fetched or accessed before (redir_far)
+logic        tlbie_q;
+logic [31:0] tlbie_ea_q;
+always_ff @(posedge clk) begin
+	tlbie_q    <= ex_leave & ~ex_abort & is_tlbie & ~reset;
+	tlbie_ea_q <= op_b;
+end
 logic        dar_ea_pend;    // the alignment exception's DAR lands now, from dar_ea_q
-logic [31:0] dar_ea_q;
+logic [31:0] dar_ea_q, dsisr_ex_q;
 /* synthesis translate_off */
 always_ff @(posedge clk)
 	if (~reset & dar_ea_pend & ((mem_fault & mem_dsi) | (ex_leave & ~ex_abort & sys_reg_write)))
@@ -2986,8 +2994,12 @@ wire [31:0] int_flat = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) |
                        ({32{ex_rs[9]}} & int_clz) | ({32{ex_rs[10]}} & int_exts) |
                        ({32{ex_rs[11]}} & int_mul_lo) | ({32{ex_rs[12]}} & int_mul_hi) | ({32{ex_rs[13]}} & int_div_q);
 // (the rotator, the slowest, meets the rest in the last level)
-(* keep = "true" *) wire [31:0] ex_rot_sel = {32{~completion_pop}} & (exq.shreg ? int_rot_mask : ex_mask_i_q) & {32{ex_rs[8]}};
-(* keep = "true" *) wire [31:0] ex_res_rest = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) | ({32{ex_rs[8]}} & int_rot_fill) |
+// (a shift by a register that takes two cycles gives the result registered in
+// the first; what an immediate one fills in comes from its registered mask)
+wire [31:0] ex_rot_rest = ex_rot_chk_q ? rot_res_q :
+                          (((ex_dec.ic.rot_op == ROT_RLWIMI) ? op_b : {32{(ex_dec.ic.rot_op == ROT_SRAW) & op_a[31]}}) & ~ex_mask_i_q);
+(* keep = "true" *) wire [31:0] ex_rot_sel = {32{~completion_pop & ~ex_rot_chk_q}} & (exq.shreg ? int_rot_mask : ex_mask_i_q) & {32{ex_rs[8]}};
+(* keep = "true" *) wire [31:0] ex_res_rest = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) | ({32{ex_rs[8]}} & ex_rot_rest) |
                        ({32{ex_rs[9]}} & int_clz) | ({32{ex_rs[10]}} & int_exts) |
                        ({32{ex_rs[11]}} & int_mul_lo) | ({32{ex_rs[12]}} & int_mul_hi) | ({32{ex_rs[13]}} & int_div_q) |
                        sys_result | ({32{ex_rs[5]}} & fpu_result[31:0]);
@@ -3352,10 +3364,7 @@ always_ff @(posedge clk) begin
 		srr1 <= (msr & SRR1_MASK) | exc_info;
 		msr  <= msr_exc;
 		if (x_mchk) msr[MSR_ME] <= 1'b0;
-		if ((x_align | x_ecx) & ~x_pre) begin
-			// (DAR lands a cycle later, from a shadow of the adder: below)
-			dsisr <= x_align ? align_dsisr : ecx_dsisr;
-		end
+		// (an alignment exception's DAR and DSISR land a cycle later: below)
 		if (irq_dec & ~irq_mchk) dec_pending <= 1'b0;
 		if (irq_mchk) mchk_pend <= 1'b0;
 	end
@@ -3367,7 +3376,11 @@ always_ff @(posedge clk) begin
 	// in between, and MEM cannot fault then (EX left with MEM's room)
 	dar_ea_q    <= int_sum;
 	dar_ea_pend <= ex_leave & ex_exc & (x_align | x_ecx) & ~x_pre & ~reset;
-	if (dar_ea_pend) dar <= dar_ea_q;
+	dsisr_ex_q  <= x_align ? align_dsisr : ecx_dsisr;
+	if (dar_ea_pend) begin
+		dar   <= dar_ea_q;
+		dsisr <= dsisr_ex_q;
+	end
 
 	// ... for the access in MEM that cannot be made (EX did not commit): a
 	// DSI, or the alignment exception of dcbz on a page it may not touch
@@ -3526,8 +3539,8 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.sr          (sr),
 	.sr_changed  ((ex_leave & ~ex_abort & is_sys & (ex_dec.sys == SYS_MTSR)) | sr_wq_v),
 	.sdr1        (sdr1),
-	.tlbie       (ex_leave & ~ex_abort & is_tlbie),
-	.tlbie_ea    (op_b),
+	.tlbie       (tlbie_q),
+	.tlbie_ea    (tlbie_ea_q),
 	.i_req       (if_req),
 	.i_addr      (if_addr),
 	.i_cancel    (redir),

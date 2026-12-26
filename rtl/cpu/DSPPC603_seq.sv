@@ -206,6 +206,8 @@ always_comb begin
 	uop.ra = ((strx | ldux_rb) & (step != 6'd0)) ? REG_TEMP : dec.ra;
 	uop.rb = dec.rb;
 	uop.rc = (step != 6'd0) ? {1'b0, str_r} : dec.rc;
+	{uop.ra_rd, uop.rb_rd, uop.rc_rd, uop.b_imm} = {ra_rd_s, rb_rd_s, rc_rd_s, b_imm_s};
+	{uop.fra_rd, uop.frb_rd, uop.frc_rd} = {fra_rd_s, frb_rd_s, frc_rd_s};
 end
 
 // whether the step is a multiple's or an immediate string's last, a step ahead
@@ -238,14 +240,15 @@ wire   scratch_s = (strx | ldux_rb) & (step != 6'd0);               // the scrat
 wire   upd_s     = (seqk == SEQ_UPDATE) & ~ldux_rb & (step != 6'd0); // rA <- rA + B: no rS, no frS
 assign nop_s     = strx & xer_zero;
 assign cr_op_s   = (seqk == SEQ_STWCX) & (step != 6'd0);
-wire   zero_s    = nop_s | cr_op_s;
-assign ra_rd_s   = ~zero_s & (dec.ra_rd | scratch_s);
-assign rb_rd_s   = ~zero_s & dec.rb_rd & ~scratch_s;
-assign b_imm_s   = ~zero_s & (dec.b_imm | scratch_s);
-assign rc_rd_s   = ~zero_s & dec.rc_rd & ~upd_s & ~(strx & (step == 6'd0));
-assign fra_rd_s  = ~zero_s & dec.fra_rd;
-assign frb_rd_s  = ~zero_s & dec.frb_rd & ~upd_s;
-assign frc_rd_s  = ~zero_s & dec.frc_rd;
+// (the two operations of their own, nop_s and cr_op_s, read nothing, but what
+// they seem to read does no harm)
+assign ra_rd_s   = (dec.ra_rd | scratch_s);
+assign rb_rd_s   = dec.rb_rd & ~scratch_s;
+assign b_imm_s   = (dec.b_imm | scratch_s);
+assign rc_rd_s   = dec.rc_rd & ~upd_s & ~(strx & (step == 6'd0));
+assign fra_rd_s  = dec.fra_rd;
+assign frb_rd_s  = dec.frb_rd & ~upd_s;
+assign frc_rd_s  = dec.frc_rd;
 
 // synthesis translate_off
 always_ff @(posedge clk) begin

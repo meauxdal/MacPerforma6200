@@ -683,7 +683,8 @@ logic        d_align_q;
 
 wire         d_lookup_ready = d_fresh;
 wire         d_ready = d_held_hit;
-wire [31:0]  d_dar_now = (d_addr == d_ea[31:2]) ? d_ea : d_ea_w;
+// (of a held request, the only kind that faults or walks)
+wire [31:0]  d_dar_now = (d_addr_held == d_ea[31:2]) ? d_ea : {d_addr_held, 2'b00};
 
 // Register a page's lookup before it can grant a request. Repeated accesses
 // use the registered load/store outcomes without a BAT mux behind the EA
@@ -839,7 +840,7 @@ always_ff @(posedge clk) begin
 		d_info_q  <= d_xl_info_q;
 		d_align_q <= d_xl_align_q;
 		d_dar_q   <= d_dar_now;
-		dw_ea    <= d_ea_w;
+		dw_ea    <= {d_addr_held, 2'b00};
 		dw_vsid  <= dxh_sr[23:0];
 		dw_key   <= msr_pr ? dxh_sr[29] : dxh_sr[30];
 		dw_store <= d_we;
