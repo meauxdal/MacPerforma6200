@@ -895,7 +895,7 @@ always_comb begin : round_pack
 	logic        to_inf;
 	logic        ovf;
 	logic        carry;
-	logic signed [13:0] e_res;
+	logic signed [13:0] e_res, e_nrm;
 	logic signed [13:0] b14;      // biased exponent, in the wider internal range
 	logic [10:0] bexp;
 	logic [51:0] frac;
@@ -923,6 +923,7 @@ always_comb begin : round_pack
 	ovf     = 1'b0;
 	carry   = 1'b0;
 	e_res   = top_q;
+	e_nrm   = top_q;
 	b14     = 14'sd0;
 	bexp    = 11'd0;
 	frac    = 52'd0;
@@ -954,10 +955,13 @@ always_comb begin : round_pack
 			// double: shift the rounded bits back up to find it.
 			snorm   = kr[24:0] << (den_q ? tc_q : 5'd0);
 			carry   = snorm[24];
-			e_res   = (den_q ? (-14'sd126 - $signed({9'd0, tc_q})) : top_q) + $signed({13'd0, carry});
+			// (a normal result's exponent, and whether it is too large, without
+			// waiting for the denormals' shift)
+			e_nrm   = top_q + $signed({13'd0, kr[24]});
+			e_res   = den_q ? (-14'sd126 - $signed({9'd0, tc_q}) + $signed({13'd0, carry})) : e_nrm;
 			frac    = {carry ? 23'd0 : snorm[22:0], 29'd0};
 			is_zero = ~up & (k_q[24:0] == 25'd0);     // (as kr, without waiting for it)
-			ovf     = ~den_q & (e_res > 14'sd127);
+			ovf     = ~den_q & (e_nrm > 14'sd127);
 			if (ovf & r_c.en[B_OE]) e_res = e_res - 14'sd192;
 			b14     = e_res + 14'sd1023;
 			bexp    = {b14[11] ^ b14[10], b14[9:0]};

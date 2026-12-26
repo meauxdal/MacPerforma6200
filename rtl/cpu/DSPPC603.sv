@@ -224,7 +224,15 @@ logic [32:0] gpr_lvt;
 (* ramstyle = "M10K, no_rw_check" *) logic [63:0] fpr_b [32];
 (* ramstyle = "M10K, no_rw_check" *) logic [63:0] fpr_c [32];
 (* ramstyle = "M10K, no_rw_check" *) logic [63:0] fpr_s [32];     // read by a store's frS field
-logic [31:0] cr;
+// CR as held (cr_q), and as it is. CR0 of a record form is held for its first
+// cycle as the sign, SO and three bits saying whether a third of the result is
+// not zero (cr0_nz): the last of the 32-bit zero test, and its choice with the
+// compares, were behind EX's operands (75 MHz)
+logic [31:0] cr_q;
+logic        cr0_part;
+logic [2:0]  cr0_nz;
+wire         cr0_z = ~(|cr0_nz);
+wire  [31:0] cr = {cr_q[31], cr0_part ? {~cr_q[31] & ~cr0_z, cr0_z} : cr_q[30:29], cr_q[28:0]};
 logic [31:0] xer;
 logic [31:0] lr;
 logic [31:0] ctr;
@@ -580,7 +588,10 @@ always_ff @(posedge clk)
 	if (~reset & ex_valid & ~x_pre & is_int & ((~ex_stall & int_unit_done) != int_resp))
 		$fatal(1, "the integer unit's registered done differs from its response");
 /* synthesis translate_on */
-assign ex_go = ex_order_ready | (exq.pass & ~cq_rc_pend & ~completion_pop);
+// (the queue's turn when its head's result is there, whether or not MEM has
+// room: without it neither goes)
+wire   cq_head_rdy = ~completion_fp_pend[completion_head] | cq_live;
+assign ex_go = ex_order_ready | (exq.pass & ~cq_rc_pend & ~cq_head_rdy);
 wire ex_ready  = ~ex_valid | (ex_regular_done & mem_room & ex_go) | completion_push_ex;
 // EX's payload goes into MEM's newer slot (decided before the abort and
 // fault checks; mem_valid follows those), or a queued completion does
@@ -946,15 +957,17 @@ always_ff @(posedge clk) begin
 	bw_meta    <= btb_new_meta;
 	bw_tgt     <= btb_wtgt_data;
 end
-// Whether the row read at this edge is the row written: the candidates
-// compared in parallel, the late grant/redirect control only selects.
-// (the next row of each way's hit and of none compared beside the tags)
-(* keep = "true" *) wire [1:0] btb_write_way = {bw_idx == pred_w_idx[1], bw_idx == pred_w_idx[0]};
-(* keep = "true" *) wire btb_write_none = (bw_idx == pred_n_idx);
-(* keep = "true" *) wire btb_write_tgt = (bw_idx == btb_tgt_idx);
-(* keep = "true" *) wire btb_write_seq = (bw_idx == btb_seq_idx);
-wire btb_write_read = btb_rd_redir ? (br_taken ? btb_write_tgt : btb_write_seq) :
-                      btb_hit0 ? btb_write_way[0] : btb_hit1 ? btb_write_way[1] : btb_write_none;
+// Whether the row read was being written: the write's row and way are kept
+// for the read's cycle and compared there, from registers, beside the tags.
+logic                    fw_we0, fw_we1;
+logic [BTB_SET_BITS-1:0] fw_idx;
+always_ff @(posedge clk) begin
+	fw_we0 <= bw_meta_we & ~bw_way & ~reset;
+	fw_we1 <= bw_meta_we & bw_way & ~reset;
+	fw_idx <= bw_idx;
+end
+assign btb_forward0 = fw_we0 & (fw_idx == btb_read_idx);
+assign btb_forward1 = fw_we1 & (fw_idx == btb_read_idx);
 
 always_ff @(posedge clk) begin
 	// Read the predicted next set alongside the next fetch address, or the
@@ -973,12 +986,6 @@ always_ff @(posedge clk) begin
 	btb_target_hold1 <= btb_target_q1;
 	btb_hold_idx <= btb_eff_idx;
 	btb_read_valid <= ~reset & ~btb_sweep;
-	// Reuse the parallel current/predicted row comparison. Selecting the
-	// row index before comparison puts late fetch control in front of the
-	// equality check and its forwarding registers. (A clear is a write of
-	// the row with validity off.)
-	btb_forward0 <= bw_meta_we & ~bw_way & btb_write_read & ~reset;
-	btb_forward1 <= bw_meta_we & bw_way & btb_write_read & ~reset;
 	btb_write_meta <= bw_meta;
 	if (btb_sweep) begin
 		btb_meta0[btb_sweep_idx] <= '0;
@@ -2885,7 +2892,8 @@ always_comb begin
 			xer_next[30] = int_ov;
 			xer_next[31] = xer[31] | int_ov;
 		end
-		if (ex_dec.cr_wr) cr_next = cr_insert(cr, ex_dec.cr_fld, int_cr_flat);
+		// (a record form's GT and EQ follow in parts: cr0_nz)
+		if (ex_dec.cr_wr) cr_next = cr_insert(cr, ex_dec.cr_fld, ex_rs[14] ? int_cr_cmp : {int_neg_flat, 2'b00, int_so_flat});
 	end
 	else begin
 		case (ex_dec.sys)
@@ -3037,12 +3045,25 @@ wire        int_sum_zero = ~(|zs_bad);
 wire int_zero_flat = (ex_rs[6] & int_sum_zero) | (ex_rs[7] & ~(|int_log_k)) | (ex_rs[8] & (ex_dec.ic.sh_reg ? ~(|rot_res_q) : int_rot_imm_zero)) |
                      (ex_rs[9] & op_a[31]) | (ex_rs[10] & ~(|int_exts)) |
                      (ex_rs[11] & ~(|int_mul_lo)) | (ex_rs[12] & ~(|int_mul_hi)) | (ex_rs[13] & ~(|int_div_q));
+// ... and in three parts, for cr0_nz
+wire int_nz_rest = (ex_rs[8] & (ex_dec.ic.sh_reg ? (|rot_res_q) : ~int_rot_imm_zero)) | (ex_rs[9] & ~op_a[31]) |
+                   (ex_rs[10] & (|int_exts)) | (ex_rs[11] & (|int_mul_lo)) | (ex_rs[12] & (|int_mul_hi)) |
+                   (ex_rs[13] & (|int_div_q));
+wire [2:0] int_nz_part = {(ex_rs[6] & (|zs_bad[31:22])) | (ex_rs[7] & (|int_log_k[31:22])) | int_nz_rest,
+                          (ex_rs[6] & (|zs_bad[21:11])) | (ex_rs[7] & (|int_log_k[21:11])),
+                          (ex_rs[6] & (|zs_bad[10:0]))  | (ex_rs[7] & (|int_log_k[10:0]))};
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid & ex_done & ~x_pre & is_int & ex_dec.cr_wr & ~ex_rs[14] & (int_zero_flat != ~(|int_nz_part)))
+		$fatal(1, "CR0's zero in parts differs");
+/* synthesis translate_on */
 wire int_neg_flat  = (ex_rs[6] & int_sum[31]) | (ex_rs[7] & int_log[31]) | (ex_rs[8] & (ex_dec.ic.sh_reg ? rot_res_q[31] : int_rot_imm_neg)) |
                      (ex_rs[10] & int_exts[31]) |
                      (ex_rs[11] & int_mul_lo[31]) | (ex_rs[12] & int_mul_hi[31]) | (ex_rs[13] & int_div_q[31]);
 wire int_lt_flat   = ex_dec.ic.is_signed ? int_lts : int_ltu;
 wire int_so_flat   = xer[31] | (ex_dec.ic.oe & int_ov);
-assign int_cr_flat = ex_rs[14] ? {int_lt_flat, ~int_lt_flat & ~int_eq, int_eq, xer[31]} :
+wire [3:0] int_cr_cmp = {int_lt_flat, ~int_lt_flat & ~int_eq, int_eq, xer[31]};
+assign int_cr_flat = ex_rs[14] ? int_cr_cmp :
                                      {int_neg_flat, ~int_neg_flat & ~int_zero_flat, int_zero_flat, int_so_flat};
 /* synthesis translate_off */
 always_ff @(posedge clk) begin
@@ -3302,9 +3323,14 @@ always_ff @(posedge clk) begin
 	resv_valid <= resv_next;
 	if (ex_leave & ~ex_abort & (ex_dec.resv == RESV_STORE)) stwcx_ok <= stwcx_store;
 
+	cr_q     <= cr;              // (a CR0 held in parts for one cycle only)
+	cr0_part <= 1'b0;
+	cr0_nz   <= int_nz_part;
+
 	// commit CR, XER, LR, CTR, FPSCR, MSR and the SPRs
 	if (ex_leave & ~ex_abort) begin
-		cr    <= cr_next;
+		cr_q  <= cr_next;
+		cr0_part <= is_int & ex_dec.cr_wr & ~ex_rs[14];
 		xer   <= xer_next;
 		lr    <= lr_next;
 		ctr   <= ctr_next;
@@ -3316,7 +3342,8 @@ always_ff @(posedge clk) begin
 	// the cycle EX leaves: EX waits for the queue's older entries)
 	if (cq_pop_fp) begin
 		fpscr <= cq_fpscr_new;
-		cr    <= cq_cr_new;
+		cr_q  <= cq_cr_new;
+		cr0_part <= 1'b0;
 	end
 
 	// mtsr's write lands a cycle after its commit, from registers (the
@@ -3412,7 +3439,8 @@ always_ff @(posedge clk) begin
 	if (reset) begin
 		ex_valid    <= 1'b0;
 		resv_valid  <= 1'b0;
-		cr          <= 32'd0;
+		cr_q        <= 32'd0;
+		cr0_part    <= 1'b0;
 		xer         <= 32'd0;
 		lr          <= 32'd0;
 		ctr         <= 32'd0;
@@ -3921,7 +3949,7 @@ always_ff @(posedge clk) begin
 		mem_fp     <= ex_dec.mem_fp;
 		mem_fsgl   <= ex_dec.mem_fsgl;
 		mem_sdata  <= ex_wdata;
-		mem_t_cr   <= cr_next;
+		mem_t_cr   <= (is_int & ex_dec.cr_wr) ? cr_insert(cr, ex_dec.cr_fld, int_cr_flat) : cr_next;
 		mem_t_xer  <= xer_next;
 		mem_t_lr   <= lr_next;
 		mem_t_ctr  <= ctr_next;

@@ -823,15 +823,9 @@ always_ff @(posedge clk) begin
 			if (d_cancelled | d_cancel | ~d_req_held) d_state <= D_IDLE;
 			else if (~w_found) begin
 				d_state   <= D_FAULT;
-				d_info_q  <= X_NOPAGE | (d_we ? X_STORE : 32'd0);
-				d_align_q <= 1'b0;
-				d_dar_q   <= d_dar_now;
 			end
 			else if (w_pfault) begin
 				d_state   <= D_FAULT;
-				d_info_q  <= X_PROT | (d_we ? X_STORE : 32'd0);
-				d_align_q <= 1'b0;
-				d_dar_q   <= d_dar_now;
 			end
 			else d_state <= D_RETRY;
 		end
@@ -839,6 +833,12 @@ always_ff @(posedge clk) begin
 		default: d_state <= D_IDLE;         // D_FAULT
 	endcase
 	if (d_cancel & (d_state == D_WALK)) d_cancelled <= 1'b1;
+	// (a walk's fault, read in D_FAULT only, whether or not it is cancelled)
+	if ((d_state == D_WALK) & w_done) begin
+		d_info_q  <= (w_found ? X_PROT : X_NOPAGE) | (d_we ? X_STORE : 32'd0);
+		d_align_q <= 1'b0;
+		d_dar_q   <= d_dar_now;
+	end
 	if (d_state == D_IDLE) begin
 		// A fault found here is answered from these in D_FAULT; they are
 		// read nowhere else, so they need no enable behind the compare

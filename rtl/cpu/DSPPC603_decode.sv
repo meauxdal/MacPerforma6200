@@ -444,73 +444,73 @@ always_comb begin
 			dec.valid = 1; dec.unit = UNIT_SYS; dec.sys = SYS_NOP;
 		end
 
-		default: begin
-			// XO form: 9-bit extended opcode with OE above it
+		default: ;
+		endcase
+		// XO form: 9-bit extended opcode with OE above it. None of these is among
+		// the ten-bit ones above, so neither choice waits for the other (75 MHz)
+		case (xo9)
+		9'd8, 9'd10, 9'd40, 9'd104, 9'd136, 9'd138,
+		9'd200, 9'd202, 9'd232, 9'd234, 9'd266: begin
+			// subfc, addc, subf, neg, subfe, adde,
+			// subfze, addze, subfme, addme, add
+			dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ADD;
+			dec.ra_rd = 1; dec.rb_rd = 1;
+			dec.rd_wr = 1;
+			dec.ic.oe = f_oe; dec.ov_wr = f_oe;
+			dec.cr_wr = f_rc;
 			case (xo9)
-			9'd8, 9'd10, 9'd40, 9'd104, 9'd136, 9'd138,
-			9'd200, 9'd202, 9'd232, 9'd234, 9'd266: begin
-				// subfc, addc, subf, neg, subfe, adde,
-				// subfze, addze, subfme, addme, add
-				dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ADD;
-				dec.ra_rd = 1; dec.rb_rd = 1;
-				dec.rd_wr = 1;
-				dec.ic.oe = f_oe; dec.ov_wr = f_oe;
-				dec.cr_wr = f_rc;
-				case (xo9)
-				9'd8:   begin dec.ic.inv_a = 1; dec.ic.cin = CIN_ONE; dec.ca_wr = 1; end
-				9'd10:  begin dec.ca_wr = 1; end
-				9'd40:  begin dec.ic.inv_a = 1; dec.ic.cin = CIN_ONE; end
-				9'd104: begin // neg: ~A + 0 + 1
-					dec.ic.inv_a = 1; dec.ic.cin = CIN_ONE;
-					dec.rb_rd = 0; dec.b_imm = 1;
-				end
-				9'd136: begin dec.ic.inv_a = 1; dec.ic.cin = CIN_CA; dec.ca_wr = 1; end
-				9'd138: begin dec.ic.cin = CIN_CA; dec.ca_wr = 1; end
-				9'd200: begin // subfze: ~A + 0 + CA
-					dec.ic.inv_a = 1; dec.ic.cin = CIN_CA; dec.ca_wr = 1;
-					dec.rb_rd = 0; dec.b_imm = 1;
-				end
-				9'd202: begin // addze: A + 0 + CA
-					dec.ic.cin = CIN_CA; dec.ca_wr = 1;
-					dec.rb_rd = 0; dec.b_imm = 1;
-				end
-				9'd232: begin // subfme: ~A + (-1) + CA
-					dec.ic.inv_a = 1; dec.ic.cin = CIN_CA; dec.ca_wr = 1;
-					dec.rb_rd = 0; dec.b_imm = 1; dec.imm = 32'hFFFFFFFF;
-				end
-				9'd234: begin // addme: A + (-1) + CA
-					dec.ic.cin = CIN_CA; dec.ca_wr = 1;
-					dec.rb_rd = 0; dec.b_imm = 1; dec.imm = 32'hFFFFFFFF;
-				end
-				default: ; // add
-				endcase
+			9'd8:   begin dec.ic.inv_a = 1; dec.ic.cin = CIN_ONE; dec.ca_wr = 1; end
+			9'd10:  begin dec.ca_wr = 1; end
+			9'd40:  begin dec.ic.inv_a = 1; dec.ic.cin = CIN_ONE; end
+			9'd104: begin // neg: ~A + 0 + 1
+				dec.ic.inv_a = 1; dec.ic.cin = CIN_ONE;
+				dec.rb_rd = 0; dec.b_imm = 1;
 			end
-			9'd11, 9'd75: begin // mulhwu, mulhw
-				dec.valid = 1; dec.unit = UNIT_MUL;
-				dec.ra_rd = 1; dec.rb_rd = 1;
-				dec.rd_wr = 1;
-				dec.ic.is_signed = xo9[6]; dec.ic.mul_high = 1;
-				dec.cr_wr = f_rc;
+			9'd136: begin dec.ic.inv_a = 1; dec.ic.cin = CIN_CA; dec.ca_wr = 1; end
+			9'd138: begin dec.ic.cin = CIN_CA; dec.ca_wr = 1; end
+			9'd200: begin // subfze: ~A + 0 + CA
+				dec.ic.inv_a = 1; dec.ic.cin = CIN_CA; dec.ca_wr = 1;
+				dec.rb_rd = 0; dec.b_imm = 1;
 			end
-			9'd235: begin // mullw
-				dec.valid = 1; dec.unit = UNIT_MUL;
-				dec.ra_rd = 1; dec.rb_rd = 1;
-				dec.rd_wr = 1;
-				dec.ic.is_signed = 1;
-				dec.ic.oe = f_oe; dec.ov_wr = f_oe;
-				dec.cr_wr = f_rc;
+			9'd202: begin // addze: A + 0 + CA
+				dec.ic.cin = CIN_CA; dec.ca_wr = 1;
+				dec.rb_rd = 0; dec.b_imm = 1;
 			end
-			9'd459, 9'd491: begin // divwu, divw
-				dec.valid = 1; dec.unit = UNIT_DIV;
-				dec.ra_rd = 1; dec.rb_rd = 1;
-				dec.rd_wr = 1;
-				dec.ic.is_signed = xo9[5];
-				dec.ic.oe = f_oe; dec.ov_wr = f_oe;
-				dec.cr_wr = f_rc;
+			9'd232: begin // subfme: ~A + (-1) + CA
+				dec.ic.inv_a = 1; dec.ic.cin = CIN_CA; dec.ca_wr = 1;
+				dec.rb_rd = 0; dec.b_imm = 1; dec.imm = 32'hFFFFFFFF;
 			end
-			default: ;
+			9'd234: begin // addme: A + (-1) + CA
+				dec.ic.cin = CIN_CA; dec.ca_wr = 1;
+				dec.rb_rd = 0; dec.b_imm = 1; dec.imm = 32'hFFFFFFFF;
+			end
+			default: ; // add
 			endcase
 		end
+		9'd11, 9'd75: begin // mulhwu, mulhw
+			dec.valid = 1; dec.unit = UNIT_MUL;
+			dec.ra_rd = 1; dec.rb_rd = 1;
+			dec.rd_wr = 1;
+			dec.ic.is_signed = xo9[6]; dec.ic.mul_high = 1;
+			dec.cr_wr = f_rc;
+		end
+		9'd235: begin // mullw
+			dec.valid = 1; dec.unit = UNIT_MUL;
+			dec.ra_rd = 1; dec.rb_rd = 1;
+			dec.rd_wr = 1;
+			dec.ic.is_signed = 1;
+			dec.ic.oe = f_oe; dec.ov_wr = f_oe;
+			dec.cr_wr = f_rc;
+		end
+		9'd459, 9'd491: begin // divwu, divw
+			dec.valid = 1; dec.unit = UNIT_DIV;
+			dec.ra_rd = 1; dec.rb_rd = 1;
+			dec.rd_wr = 1;
+			dec.ic.is_signed = xo9[5];
+			dec.ic.oe = f_oe; dec.ov_wr = f_oe;
+			dec.cr_wr = f_rc;
+		end
+		default: ;
 		endcase
 	end
 
