@@ -39,3 +39,51 @@ CPU alone, Quartus 17.0 Lite, 75 MHz constraint. CPI columns: random programs / 
 | c8 | e7beca9 | 1 | 66.97 / 68.54 | -1.60 | 2.697 / 1.544 / 2.211 / 3.868 | 279 endpoints fail. Placement: the change from c7 only shortened paths. Worst: whether an FP exception withholds the result, into the forwarding selects; the FPU's hold; logic into CR0; the FP registers' read address. |
 | d1 | c8112b5 | 1 | 68.17 / 69.03 | -1.34 | 2.697 / 1.544 / 2.225 / 3.946 | 264 endpoints fail: a logical result's zero test into CR0, the branch target buffer's collision, the memory request behind MEM's fault, the decoder. |
 | d1nr | c8112b5 | 1 | 69.75 / 69.30 | -1.10 | as d1 | The same source and seed with register retiming off: 114 endpoints fail instead of 264, and they are the RTL's own. `check.sh` has it off from here on. |
+
+Not fitted: `faba67e` (EX's waits as registers) and the seeds 2 and 3 planned for it. No version has been fitted with more than one seed yet, so none of these figures has a known spread.
+
+### The whole core
+
+Built by `syn/core.sh`, seed 1. The slack is the worst setup slack of the machine's clock.
+
+| Commit | Clock | Slack | What was slowest |
+|---|---|---|---|
+| 0158854 | 60 MHz | met | |
+| abceab8 | 66.67 MHz | -2.036 | Cuda's 68HC05, which needed a multicycle constraint. The CPU's worst was -0.087, EX's handshake into the fetch address. |
+| b9b9966 | 66.67 MHz | -0.688 | Only the CPU: WB's data forwarded into the next address (`wb_valid` to `dcache.r_v`), and a store's placement. |
+| 7d69df2 | 75 MHz | -2.290 | 574 endpoints, register retiming off. The table below. It boots System 7.5.5 on hardware. |
+
+Families of the 75 MHz build, worst slack of each. The counts are the coordinator's and count paths, not endpoints:
+
+| From | To | Slack (count) |
+|---|---|---|
+| `fq_a_wb` | `dcache.r_v` | -2.290 (107) |
+| `ea_held` | `dcache.r_v` | -2.084 (157) |
+| `ea_held` | `dcache.landed_word_next` | -1.908 (44) |
+| `wb_result` | `dcache.r_v` | -1.778 (30) |
+| `ea_held` | data cache RAM addresses | -1.695 |
+| `mem_own_left_q`, `fq_own_q` | `mem_unit.desc.win` | -1.626 |
+| `fq_b_wb` | `dcache.r_v` | -1.483 (69) |
+| `fpu.fin_own` | `mmu.d_cached_valid`, `tbl` | -1.214, -1.189 (88) |
+| branch target buffer RAM | itself | -1.119 |
+| `dcache.r_addr` | `resv_valid` | -1.080 |
+| `fpu.ez` | `fpu.zal` | -1.019 |
+| `fpu.lz_q` | `fpu.top_q` | -0.817 |
+
+Outside the CPU the first is Capella's byte enables into the SCC, at -1.172.
+
+## The next cut
+
+None of this is written yet. It comes from reading those paths cell by cell, in the order of what it should gain.
+
+1. **The forwarded address (the hub).** `fq_a_wb & ~ea_held` is a gate with a fan-out of about 100 in front of every address bit. Register that select itself: its next value is ID's WB match as an operation enters EX, or EX's own match unless its operands are captured in this cycle. That should take a level and about 1.7 ns off every path that starts there.
+2. **The request into `dcache.r_v`.** Six levels follow the page matches. Give the cache the four matches, each already gated by its entry's ok, and make `r_v` one function: early terms, or a direct request it can take and any of the four.
+3. **`landed_word` and `landed_word_next`.** They are picked out of the line being written by the new address. In a lookup that line can only be the pending store's, so keep the stored word and a wide store's second a cycle longer and register one select, as `pend_2nd0` is. Check the claim that a fill's write is never what a lookup lands on; the existing `landed_word` assertion covers it.
+4. **Store data.** Only `stfiwx` takes an FP register through the integer byte placement. Give it its own input to the last choice, so forwarded FP data skips the shift.
+5. **The queue's head and EX.** The FPU answers in order, so an answer while the head is pending is the head's: `cq_live` needs no slot compare. Register "a queued operation's answer is here" in the unit.
+6. **SPR writes.** Choose the register by the registered one-hot `ex_spr_sel`, not by comparing the number behind the commit. Flush the MMU's cached translations from `far_q`, a cycle after the redirect.
+7. **The branch target buffer.** Keep each way's next row (`pred_w_idx`) as a net of its own; Quartus had put part of that choice behind the tag compare.
+8. **The data cache's hit.** A store hit does not change a tag, only the dirty bit. If lookups wait one cycle after a write that does change one (dcbz, dcbf, dcbi, a snoop's invalidation), the hit needs only the RAM's own compares. The tag RAMs must then give old data on a collision, so `no_rw_check` has to go from them.
+9. **The FPU.** Find `top_q` for both normalisations before the choice. If `zal` stays critical, send fadd through the multiplier's stage: one more cycle of latency, but one shifter fewer.
+
+Then fit it with at least three seeds, and compare whole-core builds at 75 MHz with the table above.
