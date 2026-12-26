@@ -75,3 +75,5 @@ The ROM takes its IDE driver from the disk, and images made for SCSI Macs have n
 **2026-12-26, builds A02 and A03 (60 MHz):** A02 has the reworked CPU, A03 also the second-level cache. Both start with all four drives. A02 ran idle for 16 minutes after its benchmarks and kept the time. A03 also starts with 64 MB of memory and with the 16-inch monitor at 832×624.
 
 A-10 Attack! 1.1 starts from its CD on A03 as far as its registration dialog.
+
+**Build A04 (66.67 MHz)** stayed black: a 16-bit millisecond counter in the PRAM host never expired above 65.5 MHz, so the machine was held in reset. Fixed in d0d9089; use A03 or anything after A04.
