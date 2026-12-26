@@ -73,3 +73,5 @@ The same build mounted four drives at once: the IDE disk, a SCSI disk (Mac OS re
 The ROM takes its IDE driver from the disk, and images made for SCSI Macs have none. The test disk joins the partition map and the `Apple_Driver_ATA` partitions of a Mac OS 9.2.2 image with the HFS partition of a System 7.5.5 one. The same image starts in MAME.
 
 **2026-12-26, builds A02 and A03 (60 MHz):** A02 has the reworked CPU, A03 also the second-level cache. Both start with all four drives. A02 ran idle for 16 minutes after its benchmarks and kept the time. A03 also starts with 64 MB of memory and with the 16-inch monitor at 832×624.
+
+A-10 Attack! 1.1 starts from its CD on A03 as far as its registration dialog.
