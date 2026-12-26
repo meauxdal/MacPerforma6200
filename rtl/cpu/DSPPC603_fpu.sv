@@ -670,7 +670,7 @@ always_comb begin
 	lost_fine = ~(16'hFFFF << a_lost[3:0]);
 	lost_any  = (a_lost[12:6] != 7'd0) & (|mz);
 	for (int g = 0; g < 4; g++) begin
-		if (a_lost[5:4] > 2'(g))       lost_any = lost_any | (|16'(mz >> (16 * g)));
+		if (a_lost[5:4] > 2'(g))       lost_any = lost_any | (|(16'(mz >> (16 * g))));
 		else if (a_lost[5:4] == 2'(g)) lost_any = lost_any | (|(16'(mz >> (16 * g)) & lost_fine));
 	end
 end
