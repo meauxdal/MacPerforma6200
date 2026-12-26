@@ -15,7 +15,7 @@ From the MPC603e User's Manual (`RetroDocs/apple/Motorola/MPC603EUM.pdf`, tables
 
 | Operation | 603/603e | This core |
 |---|---|---|
-| Load, to a dependent instruction | 2 | 2 (3 to a dependent address) |
+| Load, to a dependent instruction or address | 2 | 2 |
 | Integer divide | 20 in this 603e manual (the 603 is usually given as 37) | 7 to 23 |
 | fdiv / fdivs | 33 / 18 | 33 / 19 |
 | fmr, fneg, fabs, fsel | 3, one a cycle | 2, one every 2 |

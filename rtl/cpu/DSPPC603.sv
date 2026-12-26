@@ -2685,9 +2685,8 @@ wire [31:0] ea_sum  = ea_a + ea_b;
 // (a value forwarded from MEM is captured in the waiting cycle as WB's is,
 // so either costs one cycle: ea_held)
 logic       ea_held;
-// (from the registered selects alone, whether or not what they name came:
-// if it left MEM it is in WB, and if it did not leave it is still in MEM)
-wire        ea_wait = (ex_dec.mem_rd | ex_dec.mem_wr) & (fq_a_mem_r | fq_a_upd_r | fq_b_mem_r | fq_b_upd_r);
+// (what left MEM, fq_kill, is in WB now)
+wire        ea_wait = (ex_dec.mem_rd | ex_dec.mem_wr) & ~fq_kill & (fq_a_mem_r | fq_a_upd_r | fq_b_mem_r | fq_b_upd_r);
 wire        ea_fwd  = ea_wait & ~ea_held;
 wire [31:0] ex_ea   = ex_zero ? {ea_sum[31:5], 5'b00000} : ea_sum;
 /* synthesis translate_off */
