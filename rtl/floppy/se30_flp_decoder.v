@@ -226,8 +226,17 @@ module se30_flp_decoder #(
     endcase
   end
   wire [10:0] before_c = {1'b0, gstart} + a_cyl[3:0] * spt;
-  wire [10:0] blk      = (ds_eff ? {before_c[9:0], 1'b0} : before_c) + (a_side ? {7'd0, spt} : 11'd0) + {7'd0, sector};
-  wire [23:0] tag_base = BASE + (img_800k ? 24'd409600 : 24'd204800) + {blk, 2'b00} + {blk, 1'b0};
+  // Registered in three steps (75 MHz). The arc's cylinder and side, and the
+  // sector from its data field's start, stand for hundreds of clocks before
+  // a commit reads these.
+  reg  [10:0] trk_blk;                           // the blocks before this track
+  reg  [10:0] blk;
+  reg  [23:0] tag_base;
+  always @(posedge clk) begin
+    trk_blk  <= (ds_eff ? {before_c[9:0], 1'b0} : before_c) + (a_side ? {7'd0, spt} : 11'd0);
+    blk      <= trk_blk + {7'd0, sector};
+    tag_base <= BASE + (img_800k ? 24'd409600 : 24'd204800) + {blk, 2'b00} + {blk, 1'b0};
+  end
   wire        placeable = (a_cyl < 7'd80) && (sector < spt) && (!a_side || ds_eff) && !seen[sector];
   wire        writable  = write_ok && disk_in && !loading;
 
@@ -256,7 +265,10 @@ module se30_flp_decoder #(
   wire  [4:0] spt_m = img_hd ? 5'd18 : 5'd9;
   wire  [7:0] ts    = {a_cyl, a_side};
   // the encoder's mblk: (2c + s) x spt + R - 1, spt 18 (x16 + x2) or 9 (x8 + x1)
-  wire [11:0] blk_m = (img_hd ? {ts, 4'b0000} + {3'b000, ts, 1'b0} : {1'b0, ts, 3'b000} + {4'd0, ts})
+  // (registered as blk is: R comes at least 512 bytes before a commit)
+  reg  [11:0] blk_m;
+  always @(posedge clk)
+              blk_m <= (img_hd ? {ts, 4'b0000} + {3'b000, ts, 1'b0} : {1'b0, ts, 3'b000} + {4'd0, ts})
                       + {4'd0, id_r} - 12'd1;
   wire        place_m = dm_id && id_c == a_cyl && id_h == {7'd0, a_side} && id_n == 8'd2 &&
                         id_r != 8'd0 && id_r <= {3'd0, spt_m} && m_inq && !seen[id_r[4:0] - 5'd1];

@@ -721,9 +721,10 @@ logic btb_read_valid;
 // icbi (and isync) before modified code is fetched, and translation
 // changes through mtsr, mtspr of a BAT, SDR1 or HID0, tlbie and isync;
 // each of those starts a new fold epoch, and an entry of another epoch or
-// MSR[IR] is no hit. At the epoch's wrap the whole BTB is swept.
+// MSR[IR] is no hit. The last epoch only starts a sweep of the whole BTB,
+// so that no entry outlives its epoch's number.
 logic                fold_learn;        // this commit teaches a fold entry
-logic                fold_wrap;         // the epoch wraps: sweep the BTB
+logic                fold_wrap;         // the last epoch: sweep the BTB
 logic [31:0]         fold_prev_pc;      // the last instruction committed, if it can fold the next
 logic                fold_prev_way;
 logic                fold_prev_ok;
@@ -750,6 +751,13 @@ logic ras_commit_write, ras_spec_write;
 logic [2:0] ras_commit_write_ptr, ras_spec_write_ptr;
 logic [31:0] ras_commit_write_data, ras_spec_write_data;
 logic ras_push, ras_pop;
+// The committed stack moves when the branch is decided, not when it leaves
+// (that waits for MEM's room, 75 MHz). If a fault or an interrupt then takes
+// the branch away, the pointer, count and top are put back a cycle later.
+logic ras_go, ras_applied, ras_undo;
+logic [2:0] ras_cptr_u;
+logic [3:0] ras_ccount_u;
+logic [31:0] ras_ctop_u;
 wire [2:0] ras_cptr_next = ras_push ? ras_cptr + 3'd1 : ras_pop ? ras_cptr - 3'd1 : ras_cptr;
 wire [3:0] ras_ccount_next = ras_push ? ((ras_ccount == 4'd8) ? 4'd8 : ras_ccount + 4'd1) :
                               ras_pop ? ras_ccount - 4'd1 : ras_ccount;
@@ -1032,6 +1040,19 @@ always_ff @(posedge clk) begin
 	if (ras_commit_write) ras_committed[ras_commit_write_ptr] <= ras_commit_write_data;
 	ras_cptr <= ras_cptr_next;
 	ras_ccount <= ras_ccount_next;
+	if (ras_go) begin
+		ras_cptr_u   <= ras_cptr;
+		ras_ccount_u <= ras_ccount;
+		ras_ctop_u   <= ras_ctop_q;
+	end
+	if (ras_undo) begin                    // (EX is empty: no push or pop)
+		ras_cptr   <= ras_cptr_u;
+		ras_ccount <= ras_ccount_u;
+		ras_ctop_q <= ras_ctop_u;
+	end
+	if (id_to_ex | ex_leave | mem_fault | reset) ras_applied <= 1'b0;
+	else if (ras_go) ras_applied <= 1'b1;
+	ras_undo <= (mem_fault | (ex_leave & ex_exc)) & (ras_applied | ras_go) & ~reset;
 	// A redirect selects the committed stack on the following cycle. Its
 	// post-edge state already includes that redirecting branch's push/pop.
 	// Restore the speculative array from this registered decision, while
@@ -2417,8 +2438,9 @@ assign redir_pc = mem_fault ? (vec_base | (mem_irq ? (irq_in ? 32'h500 : 32'h900
                                                          (mu_falign ? 32'h600 : 32'h300))) :
                   ex_exc    ? (vec_base | {20'd0, exc_vector}) : next_pc;
 wire   ex_final = ex_leave & ~ex_exc & ex_last;
-assign ras_push = ex_final & br_taken & ex_dec.br_lk;
-assign ras_pop = ex_final & br_taken & (br_kind == BR_LR) & ~ex_dec.br_lk & ~ex_itt & (ras_ccount != 4'd0);
+assign ras_go = ex_valid & ex_last & ex_regular_done & ex_go & ~ex_exc & ~ras_applied;
+assign ras_push = ras_go & br_taken & ex_dec.br_lk;
+assign ras_pop = ras_go & br_taken & (br_kind == BR_LR) & ~ex_dec.br_lk & ~ex_itt & (ras_ccount != 4'd0);
 // an indirect branch (bclr without link, bcctr) committing taken: into the
 // committed history and the ITT
 wire   ex_ind  = ((br_kind == BR_LR) & ~ex_dec.br_lk) | (br_kind == BR_CTR);
@@ -2539,26 +2561,37 @@ always_comb begin
 		btb_wtgt = cf_learn;
 		btb_wcnt = cf_cnt_new;
 	end
-	else if (ex_final & ~is_rfi) begin
+	else begin
+		// (the count does not wait for the commit, which only enables)
 		if (br_taken) begin
-			btb_we   = 1'b1;
-			btb_wtgt = 1'b1;
+			btb_we   = ex_final & ~is_rfi;
+			btb_wtgt = ex_final & ~is_rfi;
 			btb_wcnt = ~ex_btb ? 2'd2 : (ex_cnt == 2'd3) ? 2'd3 : (ex_cnt + 2'd1);
 		end
 		else if (ex_btb & (is_br | ex_cf)) begin
-			btb_we   = 1'b1;
+			btb_we   = ex_final & ~is_rfi;
 			btb_wcnt = (ex_cnt == 2'd0) ? 2'd0 : (ex_cnt - 2'd1);
 		end
 		else if (ex_btb & ~ex_fold) begin
-			btb_clr  = 1'b1;
+			btb_clr  = ex_final & ~is_rfi;
 		end
 	end
 end
 
 // what may fold the next instruction, and the epoch
-wire fold_epoch_step = ex_leave & ~ex_abort & ((ex_last & is_xlate) | (ex_dec.mem_rd & (ex_dec.cop == CK_ICBI)));
-assign fold_wrap = fold_epoch_step & (&fold_epoch);
+// The epoch steps in the instruction's first cycle in EX (75 MHz: not as it
+// leaves, behind MEM's room). Entries are learned only as operations leave
+// EX, so those before it have the old epoch and those after it the new one;
+// a step for an instruction that is then dropped costs only predictions.
+// The last epoch lasts until the sweep has started. What is learned in it is
+// dropped by the sweep, so no entry of it exists, and the sweep has turned
+// the reads off before the first epoch's number is used again.
+logic ex_new;
+wire fold_epoch_step = ex_valid & ex_new &
+                       ((ex_last & is_xlate) | (ex_dec.mem_rd & (ex_dec.cop == CK_ICBI)));
+assign fold_wrap = &fold_epoch;
 always_ff @(posedge clk) begin
+	ex_new <= id_to_ex & ~reset;
 	if (ex_leave) begin
 		fold_prev_ok  <= ex_final & ex_first & (ex_dec.br == BR_NONE) & ~ex_fold & ~ex_cf &
 		                 ~(is_rfi | is_mtmsr | is_xlate | x_sc);
@@ -2568,7 +2601,10 @@ always_ff @(posedge clk) begin
 		fold_prev_pc  <= ex_pc;
 		fold_prev_way <= ex_way;
 	end
-	if (fold_epoch_step) fold_epoch <= fold_epoch + 4'd1;
+	if (fold_wrap) begin
+		if (btb_sweep) fold_epoch <= 4'd0;
+	end
+	else if (fold_epoch_step) fold_epoch <= fold_epoch + 4'd1;
 	if (mem_fault | reset) fold_prev_ok <= 1'b0;
 	if (reset) fold_epoch <= 4'd0;
 end

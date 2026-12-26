@@ -53,6 +53,7 @@ Built by `syn/core.sh`, seed 1. The slack is the worst setup slack of the machin
 | b9b9966 | 66.67 MHz | -0.688 | Only the CPU: WB's data forwarded into the next address (`wb_valid` to `dcache.r_v`), and a store's placement. |
 | 7d69df2 | 75 MHz | -2.290 | 574 endpoints, register retiming off. The table below. It boots System 7.5.5 on hardware. |
 | 863799f | 75 MHz | -2.639 | 525 endpoints at 100 C (404 at -40 C, worst -2.463). The forwarded address into the memory unit's state, then `dcache.r_addr` at -1.827. Outside the CPU, the floppy decoder's cylinder into its memory address, -2.346 at -40 C. |
+| 90424db | 75 MHz | -2.810 | 658 endpoints at 100 C (344 at -40 C, worst -2.152). The grant below works: the memory unit's state fails only at -40 C, by 0.018, and `dcache.r_addr` by 0.469. The worst is now EX leaving: 447 of the 658 have their worst path from `mem_unit.cp` or `dcache.r_sure`. The floppy decoder is at -1.980 at -40 C. |
 
 Families of the 75 MHz build, worst slack of each. The counts are the coordinator's and count paths, not endpoints:
 
@@ -73,16 +74,29 @@ Families of the 75 MHz build, worst slack of each. The counts are the coordinato
 
 Outside the CPU the first is Capella's byte enables into the SCC, at -1.172.
 
-## The request's grant, not yet fitted
+## The request's grant
 
 In 863799f the worst path carried EX's request (`mu_valid`, ready about 10 ns into the cycle, behind the forwarded address, its adder and the alignment check) to the MMU, through the cache's grant and back into the memory unit's state, about 4 ns more. Two changes, neither of which moves an event by a cycle: the regression's cycle counts and counters are identical to those of 863799f.
 
 - Whether a request passed through from EX would be granted (`mu_dir_go`) is found without knowing if there is one. The two meet at the memory unit's state, the MMU's `d_outstanding` and the cache's `r_v`. Held requests, and so `S_REQ1` and `S_RSP1`, see only their own grant, from registers. The cache already read its RAMs for every address, granted or not. The idea is BeBox's, whose data cache request has no grant (`notes/ppc603-cores.md` in the workspace).
 - The forwarded address's select is a register (`ea_wb_a`, `ea_wb_b`): cut 1 below.
 
+## EX leaving, not yet fitted
+
+In 90424db the worst path went from `mem_unit.cp` or `dcache.r_sure` through MEM's room (`mem_room`) and `ex_leave` to state that only steers predictions. About 11.5 ns of its 15.6 ns was wiring. That state no longer waits for MEM's room:
+
+- **The fold epoch** (-2.220) steps in the instruction's first cycle in EX. Entries are learned only as operations leave EX, so their order against the step is the same.
+- **The branch target buffer's sweep** (-2.810) starts from registers, while the epoch is 15. That epoch lasts only until the sweep has started, and the sweep drops what is learned in it. Before, the epoch went back to 0 a cycle before the reads were turned off, so by reading the code an entry of the previous epoch 0 could still hit in that cycle. A sweep now comes every 15 steps, not 16.
+- **The committed return stack** (-2.734) moves when the branch is decided. If a fault or an interrupt then takes the branch away, its pointer, count and top are put back.
+- **The count written to the branch target buffer** (-2.062) is chosen without the commit, which only enables the write.
+
+The regression passes. Its cycle counts change by +0.024% in total: 42 of 75 runs are identical, and the largest change is +1.6% in an interrupt test that also ran 1.1% more instructions. Behind these at 100 C come `fpscr` (-1.842, also from `ex_leave`), `fq_b_mem_r` to `rot_res_q` (-1.766), `btb_read_idx` to the MMU's RAM (-1.692) and `ea_wb_a` to `dcache.r_wide_ok` (-1.436).
+
+Outside the CPU, the floppy encoder and decoder register the block numbers they compute from the cylinder and the side. In lockstep with the old modules over a whole 800K disk, and samples of the 400K, 720K and 1.44 MB formats, every output was the same in every clock.
+
 ## The next cut
 
-Cut 1 is written, not fitted. None of the others is. The list comes from reading those paths cell by cell, in the order of what it should gain.
+Cut 1 is in 90424db. None of the others is written. The list comes from reading those paths cell by cell, in the order of what it should gain.
 
 1. **The forwarded address (the hub).** `fq_a_wb & ~ea_held` is a gate with a fan-out of about 100 in front of every address bit. Register that select itself: its next value is ID's WB match as an operation enters EX, or EX's own match unless its operands are captured in this cycle. That should take a level and about 1.7 ns off every path that starts there.
 2. **The request into `dcache.r_v`.** Six levels follow the page matches. Give the cache the four matches, each already gated by its entry's ok, and make `r_v` one function: early terms, or a direct request it can take and any of the four.

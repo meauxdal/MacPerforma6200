@@ -166,12 +166,18 @@ module se30_flp_encoder #(
   wire [10:0] before_c = {1'b0, gstart} + c[3:0] * spt;        // sectors on one side before c
 
   reg  [4:0] slot;                               // the sector's place on the track
-  wire [3:0] half = (spt - 4'd1) / 2 + 4'd1;
+  // What depends on the cylinder and the side is registered (75 MHz): they
+  // change only as a side begins, and its first sector is fetched after the
+  // leftover's cells (62 or more), or MFM's 32 bytes.
+  reg  [3:0] half;
+  reg [10:0] trk_blk;                            // the blocks before this track
+  reg [23:0] trk_tag;                            // where its first block's tags are
+  reg [11:0] trk_mblk;                           // the same as trk_blk, for MFM
   wire [3:0] sector = slot[0] ? half + (slot >> 1) : (slot >> 1);   // $408321CA
-  wire [10:0] blk = (img_ds ? {before_c[9:0], 1'b0} : before_c) + (bside ? {7'd0, spt} : 11'd0) + {7'd0, sector};
+  wire [10:0] blk = trk_blk + {7'd0, sector};
   // the tags follow the file's data region, whatever the volume on it is:
   // an 800K DiskCopy file may carry a 400K volume (img_ds low)
-  wire [23:0] tag_base = BASE + (img_800k ? 24'd409600 : 24'd204800) + {blk, 2'b00} + {blk, 1'b0};
+  wire  [6:0] sec_tag = {1'b0, sector, 2'b00} + {2'b00, sector, 1'b0};    // 6 words a sector
 
   // the address field: track, sector, side, format, checksum (decoded)
   wire [5:0] h_trk = c[5:0];
@@ -182,8 +188,13 @@ module se30_flp_encoder #(
 
   // an MFM disk's block: (2c + s) x spt + slot, spt 18 (x16 + x2) or 9 (x8 + x1)
   wire  [7:0] ts    = {c, bside};
-  wire [11:0] mblk  = (img_hd ? {ts, 4'b0000} + {3'b000, ts, 1'b0} : {1'b0, ts, 3'b000} + {4'd0, ts})
-                      + {7'd0, slot};
+  wire [11:0] mblk  = trk_mblk + {7'd0, slot};
+  always @(posedge clk) begin
+    half     <= (spt - 4'd1) / 2 + 4'd1;
+    trk_blk  <= (img_ds ? {before_c[9:0], 1'b0} : before_c) + (bside ? {7'd0, spt} : 11'd0);
+    trk_tag  <= BASE + (img_800k ? 24'd409600 : 24'd204800) + {trk_blk, 2'b00} + {trk_blk, 1'b0};
+    trk_mblk <= img_hd ? {ts, 4'b0000} + {3'b000, ts, 1'b0} : {1'b0, ts, 3'b000} + {4'd0, ts};
+  end
   wire [11:0] fblk  = img_mfm ? mblk : {1'b0, blk};
   wire  [4:0] mspt  = img_hd ? 5'd18 : 5'd9;
   wire  [9:0] mlast = img_hd ? 10'd681 : 10'd653;  // a sector's last byte: gap 3 of 108 or 80
@@ -376,7 +387,7 @@ module se30_flp_encoder #(
             end
           end else if (!mem_ack) begin
             mem_req  <= 1;
-            mem_addr <= (widx < 9'd6) ? tag_base + {15'd0, widx}
+            mem_addr <= (widx < 9'd6) ? trk_tag + {17'd0, sec_tag} + {15'd0, widx}
                                        : BASE + {4'd0, fblk, 8'd0} + {15'd0, widx - 9'd6};
           end
         end
