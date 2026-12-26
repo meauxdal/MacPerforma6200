@@ -129,6 +129,7 @@ module DSPPC603_mmu
 	output logic [31:0] dbus_wdata_next,
 	output logic        dbus_ci,              // the page is cache-inhibited
 	output logic        dbus_wt,              // ... write-through
+	output logic        dbus_page_wide,       // neither keeps an access from being answered wide
 	input  logic        dbus_gnt,
 	input  logic        dbus_rvalid,
 	input  logic        dbus_rv_hit, dbus_rv_miss,
@@ -420,16 +421,13 @@ always_ff @(posedge clk)
 	for (int n = 0; n < DXL_N; n++)
 		d_match_q[n] <= d_install ? (d_cached_next == n[1:0]) : d_sum_direct ? d_match_dir[n] : d_match_held[n];
 xl_t d_hit_load, d_hit_store;
-logic [31:0] d_cached_sr;
 always_comb begin
 	d_hit_load = '0;
 	d_hit_store = '0;
-	d_cached_sr = '0;
 	for (int n = 0; n < DXL_N; n++)
 		if (d_cached_match[n]) begin
 			d_hit_load = d_hit_load | d_cached_load[n];
 			d_hit_store = d_hit_store | d_cached_store[n];
-			d_cached_sr = d_cached_sr | d_cached_sr_e[n];
 		end
 end
 // The fetch's page from the registered read-ahead page: ixl is used only
@@ -766,14 +764,32 @@ end
 // or a fault is remembered): the page compare behind the forwarded
 // operands' sum was then in front of d_state and the fault's registers (the
 // 66 MHz work, 2026-10-24). A hit's grant is unchanged.
+// (of a held request alone, its match registered: a direct one's comes with
+// EX's add)
+xl_t         dxh;
+logic [31:0] dxh_sr;
+always_comb begin
+	dxh    = '0;
+	dxh_sr = '0;
+	for (int n = 0; n < DXL_N; n++)
+		if (d_match_q[n] & d_cached_live[n]) begin
+			dxh    = dxh | (d_we ? d_cached_store[n] : d_cached_load[n]);
+			dxh_sr = dxh_sr | d_cached_sr_e[n];
+		end
+	if (~dxh.fault & d_line & (dxh.wimg[3] | dxh.wimg[2])) begin
+		dxh.ok    = 1'b0;
+		dxh.fault = 1'b1;
+		dxh.align = 1'b1;
+	end
+end
 logic d_xl_fault_q, d_xl_ok_q, d_xl_align_q, d_xl_seen_q;
 logic [31:0] d_xl_info_q;
 always_ff @(posedge clk) begin
 	d_xl_seen_q  <= (d_state == D_IDLE) & d_req_held & d_ready & ~d_ok_hit & ~reset;   // (a miss or a fault: not granted, so held)
-	d_xl_fault_q <= dxl.fault;
-	d_xl_ok_q    <= dxl.ok;
-	d_xl_align_q <= dxl.align;
-	d_xl_info_q  <= dxl.info;
+	d_xl_fault_q <= dxh.fault;
+	d_xl_ok_q    <= dxh.ok;
+	d_xl_align_q <= dxh.align;
+	d_xl_info_q  <= dxh.info;
 end
 /* synthesis translate_off */
 always_ff @(posedge clk)
@@ -824,8 +840,8 @@ always_ff @(posedge clk) begin
 		d_align_q <= d_xl_align_q;
 		d_dar_q   <= d_dar_now;
 		dw_ea    <= d_ea_w;
-		dw_vsid  <= d_cached_sr[23:0];
-		dw_key   <= msr_pr ? d_cached_sr[29] : d_cached_sr[30];
+		dw_vsid  <= dxh_sr[23:0];
+		dw_key   <= msr_pr ? dxh_sr[29] : dxh_sr[30];
 		dw_store <= d_we;
 		dw_line  <= d_line;
 	end
@@ -864,6 +880,13 @@ assign dbus_wide = ~w_bus & d_wide;
 assign dbus_wdata_next = w_bus ? 32'd0 : d_wdata_next;
 assign dbus_ci    = ~w_bus & dxl.wimg[2];
 assign dbus_wt    = ~w_bus & dxl.wimg[3];
+// (a wide access will be answered wide as far as its page goes: found for each
+// entry, so that its match only gates one bit)
+logic [DXL_N-1:0] d_wide_ok;
+always_comb
+	for (int n = 0; n < DXL_N; n++)
+		d_wide_ok[n] = ~d_cached_load[n].wimg[2] & ~(d_we & d_cached_load[n].wimg[3]);
+assign dbus_page_wide = |(d_cached_match & d_wide_ok);
 
 // ============================================================================
 //  The instruction side

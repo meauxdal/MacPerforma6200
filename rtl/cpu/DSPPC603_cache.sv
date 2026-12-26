@@ -73,6 +73,7 @@ module DSPPC603_cache
 	input  logic [31:0] wdata_next,
 	input  logic        ci,                  // cache-inhibited (WIMG I)
 	input  logic        wt,                  // write-through (WIMG W)
+	input  logic        page_wide,           // with a wide request: neither ci nor wt keeps it from being answered wide
 	output logic        gnt,
 	output logic        rvalid,
 	output logic [31:0] rdata,
@@ -820,7 +821,7 @@ always_ff @(posedge clk) begin
 		r_ci         <= ci;
 		r_wt         <= wt;
 		r_sure       <= WRITABLE & ~payload_snoop & (kind == CK_WORD) & wide & (addr[4:2] != 3'd7) &
-		                ~ci & enable & ~lock & ~(we & wt);
+		                page_wide & enable & ~lock;
 		r_wide_ok    <= ~payload_snoop & (kind == CK_WORD) & wide & (addr[4:2] != 3'd7) & ~ci & enable;
 		r_unc_load   <= WRITABLE & (payload_snoop | ~we) & (ci | ~enable);
 	end

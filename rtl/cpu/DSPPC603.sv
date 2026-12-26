@@ -606,7 +606,7 @@ logic [31:0] mu_wdata_next, mu_rdata_next;
 // ---- the buses between the MMU and the caches -------------------------------
 logic        ib_req, ib_gnt, ib_rvalid, ib_ci;
 logic [31:0] ib_addr, ib_rdata;
-logic        db_req, db_we, db_gnt, db_rvalid, db_ci, db_wt;
+logic        db_req, db_we, db_gnt, db_rvalid, db_ci, db_wt, db_page_wide;
 ck_t         db_kind;
 logic [29:0] db_addr;
 logic [3:0]  db_be;
@@ -2960,8 +2960,17 @@ wire [31:0] int_flat = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) |
                        ({32{ex_rs[9]}} & int_clz) | ({32{ex_rs[10]}} & int_exts) |
                        ({32{ex_rs[11]}} & int_mul_lo) | ({32{ex_rs[12]}} & int_mul_hi) | ({32{ex_rs[13]}} & int_div_q) |
                        sys_result | ({32{ex_rs[5]}} & fpu_result[31:0]);
+wire [63:0] mem_result_d = {completion_pop ? cq_h_value[63:32] :
+                            ({32{ex_rs[5]}} & fpu_result[63:32]) | ({32{ex_rs[4]}} & 32'hFFF80000),
+                            (completion_pop ? cq_h_value[31:0] : ex_res_rest) |
+                            (int_rot_raw & ex_rot_sel & {32{~completion_pop}})};
+/* synthesis translate_off */
 wire [63:0] ex_result = {({32{ex_rs[5]}} & fpu_result[63:32]) | ({32{ex_rs[4]}} & 32'hFFF80000),
                          ex_res_rest | (int_rot_raw & ex_rot_sel)};
+always_ff @(posedge clk)
+	if (~reset & mem_take & (mem_result_d != (completion_pop ? cq_h_value : ex_result)))
+		$fatal(1, "MEM's result differs from its source");
+/* synthesis translate_on */
 // CR0 the same way: each operation's zero and sign from its own result, chosen
 // by ex_rs, and a compare's field by its own select, instead of the ALU's
 // choice of its operation's flags and then the integer unit's of its unit's
@@ -3016,15 +3025,9 @@ endfunction
 function automatic logic [2:0] ra_match(input dec_t d, input logic [5:0] r);
 	ra_match = {d.ra_rd & (r == d.ra), d.rb_rd & ~d.b_imm & (r == d.rb), d.rc_rd & (r == d.rc)};
 endfunction
-wire       fwd_ex_ok   = ex_leave & ~ex_abort;
-wire       fwd_mem_own = mem_valid;   // (if it leaves: fq_kill, at the use)
-// (flat since the 66 MHz work, 2026-10-24: each candidate's matches are found
-// from registers, and the late signals, completion_pop, ex_leave and mem_take,
-// form one-hot selects for one AND-OR, not nested choices)
-// (a popped FP entry whose write is suppressed forwards nothing: mem_rd_wr)
-wire fs_pop = mem_take & completion_pop & (~completion_queue[completion_head].fp | cq_h_we);
-wire fs_ex  = mem_take & ~completion_pop & fwd_ex_ok;
-wire fs_mem = ~mem_take & fwd_mem_own;
+// (the matches of each candidate are found from registers, and the late
+// signals, a pop, EX's take and ID's move, only choose; what an aborted or
+// faulted operation would forward goes to one that is cancelled too)
 // A sum or a logical result goes from EX's units straight into ID's A and B,
 // beside MEM's result register, so that an address made of it does not wait
 // (ea_fwd); an updated rA is such a sum
@@ -3037,18 +3040,18 @@ wire id_byp_b = ex_valid & ex_byp & id_uop_f.rb_rd & ~id_uop_f.b_imm &
 function automatic logic [14:0] fwd_sel(input dec_t d, input logic from_id);
 	logic [5:0] c_pop, c_ex, c_mem, m_mem, m_wb;
 	logic [2:0] u_ex, u_mem, u;
-	c_pop = rd_match(d, completion_queue[completion_head].rd);
+	c_pop = (~completion_queue[completion_head].fp | cq_h_we) ? rd_match(d, completion_queue[completion_head].rd) : 6'd0;
 	c_ex  = ex_rd_wr  ? rd_match(d, ex_rd)  : 6'd0;
-	c_mem = mem_rd_wr ? rd_match(d, mem_rd) : 6'd0;
+	c_mem = (mem_valid & mem_rd_wr) ? rd_match(d, mem_rd) : 6'd0;
 	if (from_id & ex_byp & ~ex_dec.mem_rd) c_ex[5:4] = 2'd0;                 // (ID has taken it: id_byp_a)
-	m_mem = ({6{fs_pop}} & c_pop) | ({6{fs_ex}} & c_ex) | ({6{fs_mem}} & c_mem);
+	m_mem = completion_pop ? c_pop : mem_payload_take ? c_ex : c_mem;
 	m_wb  = fwd_wb_v ? rd_match(d, fwd_wb_rd) : 6'd0;
 	if (from_id & ~mo_valid & ~mem_load) m_wb[5:3] = 3'd0;   // (ID has taken it: mem_gives)
 	if (from_id) m_wb[5:4] = m_wb[5:4] & ~{id_byp_a, id_byp_b};   // (... or the newer one from EX)
 	u_ex  = ex_dec.upd ? ra_match(d, ex_dec.ra)  : 3'd0;
-	u_mem = mem_upd    ? ra_match(d, mem_upd_ra) : 3'd0;
+	u_mem = (mem_valid & mem_upd) ? ra_match(d, mem_upd_ra) : 3'd0;
 	if (from_id & ex_byp) u_ex[2:1] = 2'd0;
-	u     = ({3{fs_ex}} & u_ex) | ({3{fs_mem}} & u_mem);
+	u     = completion_pop ? 3'd0 : mem_payload_take ? u_ex : u_mem;
 	fwd_sel = {m_mem, m_wb, u};
 endfunction
 wire [14:0] fwd_sel_id = fwd_sel(id_uop_f, 1'b1);
@@ -3554,6 +3557,7 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.dbus_wdata_next (db_wdata_next),
 	.dbus_ci     (db_ci),
 	.dbus_wt     (db_wt),
+	.dbus_page_wide (db_page_wide),
 	.dbus_gnt    (db_gnt),
 	.dbus_rvalid (db_rvalid),
 	.dbus_rv_hit (dc_rv_hit),
@@ -3631,6 +3635,7 @@ DSPPC603_cache #(.WRITABLE (0), .IDXW (IC_IDXW), .WAYS (CACHE_WAYS)) icache
 	.wdata_next (32'd0),
 	.ci         (ib_ci),
 	.wt         (1'b0),
+	.page_wide  (1'b0),
 	.gnt        (ib_gnt),
 	.rvalid     (ib_rvalid),
 	.rdata      (ib_rdata),
@@ -3688,6 +3693,7 @@ DSPPC603_cache #(.WRITABLE (1), .LATE_ANSWER (0), .IDXW (DC_IDXW), .WAYS (CACHE_
 	.wdata_next (db_wdata_next),
 	.ci         (db_ci),
 	.wt         (db_wt),
+	.page_wide  (db_page_wide),
 	.gnt        (db_gnt),
 	.rvalid     (db_rvalid),
 	.rdata      (db_rdata),
@@ -3805,7 +3811,6 @@ always_ff @(posedge clk) begin
 		mem_upd <= 1'b0;
 		mem_rd <= completion_queue[completion_head].rd;
 		mem_rd_wr <= ~completion_queue[completion_head].fp | cq_h_we;
-		mem_result <= cq_h_value;
 		mem_load <= 1'b0;
 		mem_store <= 1'b0;
 		mem_resv_set <= 1'b0;
@@ -3821,6 +3826,8 @@ always_ff @(posedge clk) begin
 		mem_t_msr <= msr;
 	end
 
+	// (a queued completion's value joins the results beside the rotator's)
+	if (mem_take) mem_result <= mem_result_d;
 	if (mem_payload_take) begin
 		mem_pc     <= ex_pc;
 		mem_insn   <= ex_insn;
@@ -3833,7 +3840,6 @@ always_ff @(posedge clk) begin
 		mem_first  <= ex_first;
 		mem_rd     <= ex_rd;
 		mem_rd_wr  <= ex_rd_wr;
-		mem_result <= ex_result;
 		mem_ea     <= ex_ea;
 		mem_load   <= ex_dec.mem_rd;
 		mem_store  <= ex_dec.mem_wr & ((ex_dec.resv != RESV_STORE) | stwcx_store);

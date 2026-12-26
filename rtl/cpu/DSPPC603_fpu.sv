@@ -476,11 +476,15 @@ logic  flush_q;            // the flush, a cycle late
 logic  own_in;             // the operation in the unit is the requester's own: only that is flushed
 // (the requester's own answer may wait for it, but then nothing is behind it:
 // the requester asks for nothing more meanwhile)
-wire   hold  = (|lzc_q) | shf_q;
+logic  hold_q;             // lzc_q or shf_q, in one register (75 MHz: it enables the whole unit)
+wire   hold  = hold_q;
 /* synthesis translate_off */
-always_ff @(posedge clk)
+always_ff @(posedge clk) begin
+	if (~reset & (hold_q != ((|lzc_q) | shf_q)))
+		$fatal(1, "the pipeline's hold differs from its reasons");
 	if (~reset & fin_v & fin_own & (v_m | v_a | v_n | v_r | (fstate != F_IDLE)))
 		$fatal(1, "an FP operation is behind the requester's own");
+end
 /* synthesis translate_on */
 wire   empty = ~(v_m | v_a | v_n | v_r | fin_v);
 logic  f_div, f_rsq;
@@ -790,6 +794,7 @@ function automatic logic [6:0] l_of(input fctl_t cc, input logic t, input logic 
 endfunction
 wire [6:0] l_of0   = l_of(n_c, tiny0, under0, ipos0, drop0[6:0]);
 wire [6:0] l_of1   = l_of(n_c, tiny1, under1, ipos1, drop1[6:0]);
+wire       shf_need = v_n & ~n_c.sp & (n_c.int_ | (tiny & ~n_c.en[B_UE]));
 wire [4:0] tc_of0  = (under0 > 14'sd24) ? 5'd24 : under0[4:0];
 wire [4:0] tc_of1  = (under1 > 14'sd24) ? 5'd24 : under1[4:0];
 wire signed [13:0] top_up0 = top0 + (n_c.sgl ? 14'sd192 : 14'sd1536);
@@ -825,6 +830,7 @@ wire [55:0] d_t2 = d_r4 - {2'd0, mz, 1'b0};
 wire [55:0] d_t3 = d_r4 - {1'b0, d_three};
 
 logic [1:0]  d_digit;
+wire [53:0] d_first = {1'b0, mx} - {1'b0, mz};     // the first step
 logic [52:0] d_next;
 
 always_comb begin
@@ -1070,8 +1076,8 @@ always_ff @(posedge clk) begin
 
 	F_DIV0: begin
 		// operands are normalised: the quotient is in (1/2, 2)
-		if (mx >= mz) begin
-			d_rem <= mx - mz;
+		if (~d_first[53]) begin
+			d_rem <= d_first[52:0];
 			d_quo <= 57'd1;
 		end
 		else begin
@@ -1166,6 +1172,7 @@ always_ff @(posedge clk) begin
 	if (~hold) begin
 		v_n   <= v_a | m_to_n | div_n;
 		lzc_q <= 2'd0;
+		hold_q <= shf_need;
 		if (v_a) begin
 			n_c      <= a_c;
 			e_win_n  <= e_win;
@@ -1179,7 +1186,10 @@ always_ff @(posedge clk) begin
 			// above, and N shifts once more if that is zero
 			else if (~eff_sub) lz_q <= add_lz_eff;
 			else if (sub_z_big | sub_p_big) lz_q <= sub_lz;
-			else lzc_q <= {1'b0, ~a_c.sp};
+			else begin
+				lzc_q <= {1'b0, ~a_c.sp};
+				if (~a_c.sp) hold_q <= 1'b1;
+			end
 		end
 		else if (v_m) begin
 			// no addend (fmul): the product is the sum, its top at bit 105 or
@@ -1209,10 +1219,12 @@ always_ff @(posedge clk) begin
 		lz_bits_q <= lz_pad[175 - 16*lz_grp -: 16];
 		rzero_q   <= (r_q == 162'd0) & ~r_sticky;
 		lzc_q     <= 2'b10;
+		hold_q    <= 1'b1;
 	end
 	if (lzc_q[1]) begin
 		lz_q  <= {lz_grp_q, lz_fine};
 		lzc_q <= 2'b00;
+		hold_q <= 1'b0;
 	end
 
 	// ---- R -------------------------------------------------------------------
@@ -1241,13 +1253,14 @@ always_ff @(posedge clk) begin
 		k_q   <= n_c.sgl ? {40'd0, norm[161:138]} : {11'd0, norm[161:109]};
 		rb_q  <= n_c.sgl ? norm[137] : norm[108];
 		sk_q  <= r_sticky | (n_fix ? st_r1 : st_r0);
-		shf_q <= v_n & ~n_c.sp & (n_c.int_ | (tiny & ~n_c.en[B_UE]));
+		shf_q <= shf_need;
 	end
 	if (shf_q) begin
 		k_q   <= sh_x[128:65];
 		rb_q  <= sh_x[64];
 		sk_q  <= w_sticky | (|sh_x[63:0]);
 		shf_q <= 1'b0;
+		if (~lzc_q[0]) hold_q <= 1'b0;
 	end
 
 	// ---- the answer ----------------------------------------------------------
@@ -1384,6 +1397,7 @@ always_ff @(posedge clk) begin
 		{v_m, v_a, v_n, v_r, fin_v} <= 5'd0;
 		lzc_q    <= 2'd0;
 		shf_q    <= 1'b0;
+		hold_q   <= 1'b0;
 	end
 end
 
