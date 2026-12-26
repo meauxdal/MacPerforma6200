@@ -76,9 +76,11 @@ module DSPPC603_cache
 	output logic        gnt,
 	output logic        rvalid,
 	output logic [31:0] rdata,
+	output logic        rerr,                // with rvalid (the read-only cache): the bus ended the read in an error
 	output logic        rvalid_wide,
 	output logic [31:0] rdata_next,
 	output logic        wide_sure,           // the request in hand (S_LOOK on) is wide and will be answered wide
+	output logic        unc_load,            // the request in hand is a load no line will serve
 	output logic        slow,                // busy beyond a lookup: a miss, a write-back, a snoop, a sweep
 	output logic        posted,              // a posted write has not reached memory yet (sync waits)
 
@@ -101,6 +103,7 @@ module DSPPC603_cache
 	output logic [3:0]  mem_be,
 	output logic [255:0] mem_wdata,
 	input  logic        mem_ack,
+	input  logic        mem_err,             // with mem_ack: a bus error (the read-only cache answers it, rerr)
 	input  logic [255:0] mem_rdata,
 
 	// a write of the tag or data RAMs at this edge (DSPPC603's capture records
@@ -234,6 +237,7 @@ way_t        r_way;          // the way chosen for a write-back or fill
 logic        r_after_wb;     // the write-back is followed by a fill
 logic [255:0] wb_data;
 logic [31:0] unc_data;       // an uncached word read, answered from here in S_UANS
+logic        unc_err;        // ... or the error of a read the bus gave up (WRITABLE = 0)
 logic [2:0]  wb_slot;        // S_WBREAD: the slot read at the end of this cycle (4: done)
 logic [TAGW-1:0] wb_tag;
 logic        inval_pend;
@@ -475,6 +479,8 @@ always_ff @(posedge clk)
 // store (which memory takes a word at a time). A miss is filled and looked
 // at again, then answered wide. From the request's registers only.
 assign wide_sure = WRITABLE & k_word & wide_hit & ~r_ci & enable & ~lock & ~(r_we & r_wt) & ~r_snoop;
+assign unc_load = WRITABLE & ~r_we & (r_ci | ~enable);
+assign rerr     = ~WRITABLE & (state == S_UANS) & unc_err;
 wire [7:0] st_wwe_next = 8'd1 << (3'd6 - r_word);
 
 // A cached word hit can admit the next request. Writes to the same set are
@@ -634,7 +640,7 @@ always_comb begin
 
 	S_FILL: begin
 		mem_req = 1'b1;
-		if (mem_ack) begin
+		if (mem_ack & (WRITABLE | ~mem_err)) begin
 			data_we[r_way] = 1'b1;
 			tag_we[r_way]  = 1'b1;
 		end
@@ -809,6 +815,7 @@ always_ff @(posedge clk) begin
 
 	S_UNC: if (mem_ack) begin
 		unc_data <= mem_rdata[31:0];
+		unc_err  <= mem_err;
 		state    <= S_UANS;
 	end
 	S_UANS: state <= gnt ? S_LOOK : S_IDLE;
@@ -823,7 +830,8 @@ always_ff @(posedge clk) begin
 
 	S_FILL: if (mem_ack) begin
 		plru[r_idx] <= touch(tree, r_way);
-		state <= S_RETRY;
+		state <= (~WRITABLE & mem_err) ? S_UANS : S_RETRY;
+		unc_err <= mem_err;
 	end
 
 	S_RETRY: state <= S_LOOK;

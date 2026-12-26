@@ -71,6 +71,7 @@ module DSPPC603_mem_unit
 	output logic [31:0] dbus_wdata_next,
 	input  logic        dbus_gnt,
 	input  logic        dbus_sure,   // while answering (S_RSP0): the access is wide and the cache will answer it wide
+	input  logic        dbus_unc_load, // ... : it is an uncached load, whose bus may end it in an error: not passed
 	input  logic        dbus_rvalid,
 	input  logic        dbus_fault,
 	input  logic [31:0] dbus_rdata,
@@ -175,7 +176,7 @@ wire [7:0]  bewin = bus_nbytes[3] ? 8'hFF : (ones >> bus_ea[1:0]);
 // the accepted operation waits in MEM with its saved descriptor.
 assign req_ready  = ~qv;
 assign pending_ungranted = (state == S_HOLD0);
-assign final_q    = ((state == S_RSP0) & (~two_words | dbus_sure)) | (state == S_RSP1);
+assign final_q    = (((state == S_RSP0) & (~two_words | dbus_sure)) | (state == S_RSP1)) & ~dbus_unc_load;
 assign dbus_req   = ~reset & ((req_valid & first_slot) | (state == S_HOLD0) | (state == S_REQ1));
 assign dbus_we    = saved ? c.we : we;
 assign dbus_kind  = saved ? c.kind : kind;

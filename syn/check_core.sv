@@ -16,6 +16,7 @@ module check_core
 	input  logic [31:0]  i_reset_pc,
 
 	input  logic         i_mem_ack,
+	input  logic         i_mem_err,
 	input  logic [255:0] i_mem_rdata,
 	output logic         o_mem_req,
 	output logic         o_mem_we,
@@ -35,7 +36,7 @@ module check_core
 
 logic         reset_q;
 logic [31:0]  reset_pc_q;
-logic         mem_ack_q, snoop_req_q, snoop_we_q;
+logic         mem_ack_q, mem_err_q, snoop_req_q, snoop_we_q;
 logic [255:0] mem_rdata_q;
 logic [31:5]  snoop_addr_q;
 logic         ext_irq_q, tb_tick_q;
@@ -51,6 +52,7 @@ always_ff @(posedge clk) begin
 	ext_irq_q    <= i_ext_irq;
 	tb_tick_q    <= i_tb_tick;
 	mem_ack_q    <= i_mem_ack;
+	mem_err_q    <= i_mem_err;
 	mem_rdata_q  <= i_mem_rdata;
 	snoop_req_q  <= i_snoop_req;
 	snoop_we_q   <= i_snoop_we;
@@ -80,6 +82,7 @@ DSPPC603 cpu
 	.mem_be        (mem_be),
 	.mem_wdata     (mem_wdata),
 	.mem_ack       (mem_ack_q),
+	.mem_err       (mem_err_q),
 	.mem_rdata     (mem_rdata_q),
 	.snoop_req     (snoop_req_q),
 	.snoop_we      (snoop_we_q),

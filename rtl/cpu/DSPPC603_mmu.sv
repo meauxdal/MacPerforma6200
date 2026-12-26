@@ -77,6 +77,7 @@ module DSPPC603_mmu
 	input  logic        ibus_gnt,
 	input  logic        ibus_rvalid,
 	input  logic [31:0] ibus_rdata,
+	input  logic        ibus_rerr,            // with ibus_rvalid: the bus ended the fetch in an error
 
 	// data access, in the memory unit's bus terms
 	input  logic        d_pre,
@@ -903,7 +904,8 @@ assign ibus_addr = i_ir_q ? {ixl.pa[31:12], i_addr[11:0]} : i_addr;
 assign ibus_ci   = ixl.wimg[2];
 assign i_rvalid  = ibus_rvalid | (i_state == I_FAULT);
 assign i_rdata   = ibus_rdata;
-assign i_fault   = (i_state == I_FAULT);
-assign i_srr1    = i_info_q;
+assign i_fault   = (i_state == I_FAULT) | ibus_rerr;
+// (SRR1[13], a machine check's: the pipeline tells it from an ISI by that)
+assign i_srr1    = ibus_rerr ? 32'h00040000 : i_info_q;
 
 endmodule

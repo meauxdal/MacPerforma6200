@@ -87,7 +87,7 @@
 //  instructions. DAR receives the unmunged address for an alignment
 //  exception (it is taken in EX), the munged one for a DSI (in MEM).
 //
-//  Not here yet: trace and machine-check exceptions.
+//  Not here yet: the trace exception.
 //
 //  The 603 (this copy of DSPPC604; docs/DSPPC603_notes.md has the sources)
 //    PVR 0003xxxx; 8 KB caches of two ways; no performance monitor, DABR
@@ -142,6 +142,16 @@ module DSPPC603
 	output logic [255:0] mem_wdata,
 	input  logic        mem_ack,
 	input  logic [255:0] mem_rdata,
+	// a bus error (TEA), valid with mem_ack: the transaction ends and a
+	// machine check follows (0x200, SRR1[13], MSR[ME] cleared; taken with
+	// MSR[ME] off too, where a 603 checkstops). For data it is taken as an
+	// interrupt is, SRR0 the first instruction not yet done; an uncached
+	// load is not passed, so that is the one after it, and its register is
+	// written with mem_rdata, as the 603e's manual has it (4.5.2). A store
+	// may be posted: sync waits for it and then takes its error. A failed
+	// fetch goes with its instruction: SRR0 is its own address, and one
+	// never executed raises nothing.
+	input  logic        mem_err,
 
 	// snoop: anything else about to read (snoop_we = 0) or write memory
 	// presents the line first and goes ahead after the acknowledge
@@ -227,7 +237,7 @@ localparam logic [31:0] MSR_TGPR  = 32'h00020000;  // shadow GPR0-3 for the TLB 
 // ICE, DCE, ILOCK, DLOCK; FBIOB, NOOPTI. ICFI and DCFI act once and clear.
 localparam logic [31:0] HID0_MASK = 32'hBFF8F011;
 localparam logic [31:0] SRR1_MASK = 32'h87C0FFFF;  // MSR bits saved in SRR1 and restored by rfi
-localparam int MSR_EE = 15, MSR_PR = 14, MSR_FP = 13, MSR_FE0 = 11, MSR_FE1 = 8, MSR_IP = 6,
+localparam int MSR_EE = 15, MSR_PR = 14, MSR_FP = 13, MSR_ME = 12, MSR_FE0 = 11, MSR_FE1 = 8, MSR_IP = 6,
                MSR_IR = 5, MSR_DR = 4;
 
 logic [31:0] msr;
@@ -585,6 +595,8 @@ logic         dc_inv_ack_q;
 logic [31:5]  dc_inv_addr;
 logic         dc_slow;                     // the data cache is busy beyond a lookup
 logic         dc_posted;                   // ... or has a posted write not yet in memory
+logic         ib_rerr;                     // the instruction cache's answer is a bus error
+logic         dc_unc_load;                 // the access it is answering is an uncached load
 logic         dc_wide_sure;                // the access it is answering is wide and will be answered wide
 logic         ic_snoop_ack, dc_snoop_ack;
 logic         dc_dbg_wr_v;
@@ -2396,6 +2408,8 @@ wire [3:0] sr_idx = ex_dec.rb_rd ? srin_idx_q : ex_insn[19:16];
 // ---- exceptions -------------------------------------------------------------
 
 // conditions that do not need the instruction to execute
+logic mchk_pend;                 // a data transaction ended in a bus error (mem_err)
+wire irq_mchk = ex_first & mchk_pend;
 wire irq_ext  = ex_first & msr[MSR_EE] & irq_in;
 wire irq_dec  = ex_first & msr[MSR_EE] & dec_pending & ~irq_in;
 wire x_isi    = ex_isi;
@@ -2424,7 +2438,7 @@ end
 wire x_priv   = ex_dec.priv & msr[MSR_PR] & ~x_spr;
 wire x_ill    = ex_ill | x_spr;
 wire x_fpu    = ex_dec.fp_use & ~msr[MSR_FP];
-assign x_pre  = irq_ext | irq_dec | x_isi | fpe_pend | x_priv | x_ill | x_fpu;
+assign x_pre  = irq_mchk | irq_ext | irq_dec | x_isi | fpe_pend | x_priv | x_ill | x_fpu;
 
 // conditions that come out of executing it: a trap instruction compares in
 // the ALU and its TO field tests the flags
@@ -2482,13 +2496,15 @@ assign ex_abort = x_pre | x_sc | x_trap | x_align | x_ecx;   // the instruction 
 wire x_fpen   = ~ex_abort & ex_dec.fpscr_wr & (is_fpu ? fpu_fex : fsys_fex_q) & fp_trap_on;
 assign ex_exc = ex_abort | x_fpen;
 
+localparam logic [31:0] SRR1_TEA = 32'h00040000;   // SRR1[13]: a transfer error ended the access
 logic [31:0] exc_info;      // the cause bits of SRR1
 
 always_comb begin
 	exc_info = 32'd0;
-	if (irq_ext)       exc_vector = 12'h500;
+	if (irq_mchk)      begin exc_vector = 12'h200; exc_info = SRR1_TEA; end
+	else if (irq_ext)  exc_vector = 12'h500;
 	else if (irq_dec)  exc_vector = 12'h900;
-	else if (x_isi)    begin exc_vector = 12'h400; exc_info = ex_isi_info; end
+	else if (x_isi)    begin exc_vector = ex_isi_info[18] ? 12'h200 : 12'h400; exc_info = ex_isi_info; end
 	// a pending exception is taken at a later instruction: SRR1[15] says so (measured)
 	else if (fpe_pend) begin exc_vector = 12'h700; exc_info = 32'h00110000; end
 	else if (x_priv)   begin exc_vector = 12'h700; exc_info = 32'h00040000; end
@@ -2522,6 +2538,8 @@ wire [31:0] ecx_dsisr = 32'h00100000 | (ex_dec.mem_wr ? 32'h02000000 : 32'd0);
 // MSR on exception entry: interrupts, translation, floating point and user
 // mode off; ME, IP and ILE kept; LE takes ILE
 wire [31:0] msr_exc = (msr & 32'h00011040) | {31'd0, msr[16]};
+// ... and a machine check clears ME as well
+wire        x_mchk  = irq_mchk | (x_isi & ~irq_ext & ~irq_dec & ex_isi_info[18]);
 // what msr is written with at this edge (the MMU keeps its own copy of
 // IR and PR from it): the writes below, in their order of precedence
 wire [31:0] msr_d = reset ? 32'h00000040 :
@@ -2994,11 +3012,13 @@ always_ff @(posedge clk) begin
 		srr0 <= (x_sc & ~x_pre) ? ex_pc4 : ex_pc;   // an interrupt taken at sc returns to the sc
 		srr1 <= (msr & SRR1_MASK) | exc_info;
 		msr  <= msr_exc;
+		if (x_mchk) msr[MSR_ME] <= 1'b0;
 		if ((x_align | x_ecx) & ~x_pre) begin
 			// (DAR lands a cycle later, from a shadow of the adder: below)
 			dsisr <= x_align ? align_dsisr : ecx_dsisr;
 		end
-		if (irq_dec) dec_pending <= 1'b0;
+		if (irq_dec & ~irq_mchk) dec_pending <= 1'b0;
+		if (irq_mchk) mchk_pend <= 1'b0;
 	end
 
 	// the alignment exception's DAR lands a cycle after its commit, from a
@@ -3012,6 +3032,10 @@ always_ff @(posedge clk) begin
 
 	// ... for the access in MEM that cannot be made (EX did not commit): a
 	// DSI, or the alignment exception of dcbz on a page it may not touch
+	// a bus error on the data side: at the acknowledge's edge, so before the
+	// cache answers the load (S_UANS) and as a posted store's buffer empties
+	if (dm_ack & mem_err) mchk_pend <= 1'b1;
+
 	if (mem_fault) begin
 		ex_valid <= 1'b0;
 		srr0  <= mem_pc;
@@ -3034,6 +3058,7 @@ always_ff @(posedge clk) begin
 		fpscr       <= 32'd0;
 		msr         <= 32'h00000040;   // exception vectors at FFFxxxxx
 		dec_pending <= 1'b0;
+		mchk_pend   <= 1'b0;
 		dec_r       <= 32'hFFFFFFFF;
 		tbl         <= 32'd0;
 		tbu         <= 32'd0;
@@ -3095,6 +3120,7 @@ DSPPC603_mem_unit mem_unit
 	.dbus_wdata_next (mu_wdata_next),
 	.dbus_gnt    (mu_gnt),
 	.dbus_sure   (dc_wide_sure),
+	.dbus_unc_load (dc_unc_load),
 	.dbus_rvalid (mu_rvalid),
 	.dbus_fault  (mu_bfault),
 	.dbus_rdata  (mu_bus_rdata),
@@ -3150,6 +3176,7 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.ibus_gnt    (ib_gnt),
 	.ibus_rvalid (ib_rvalid),
 	.ibus_rdata  (ib_rdata),
+	.ibus_rerr   (ib_rerr),
 	.d_pre       (ex_leave & ~ex_abort & (ex_dec.mem_rd | ex_dec.mem_wr)),
 	.d_ea_next   (ex_ea),
 	.d_req       (mu_req),
@@ -3267,10 +3294,12 @@ DSPPC603_cache #(.WRITABLE (0), .IDXW (IC_IDXW), .WAYS (CACHE_WAYS)) icache
 	.gnt        (ib_gnt),
 	.rvalid     (ib_rvalid),
 	.rdata      (ib_rdata),
+	.rerr       (ib_rerr),
 	/* verilator lint_off PINCONNECTEMPTY */
 	.rvalid_wide (),
 	.rdata_next (),
 	.wide_sure  (),
+	.unc_load   (),
 	.slow       (),
 	.posted     (),
 	.inv_req    (),
@@ -3288,6 +3317,7 @@ DSPPC603_cache #(.WRITABLE (0), .IDXW (IC_IDXW), .WAYS (CACHE_WAYS)) icache
 	.mem_be     (im_be),
 	.mem_wdata  (im_wdata),
 	.mem_ack    (im_ack),
+	.mem_err    (mem_err),
 	.mem_rdata  (mem_rdata),
 	/* verilator lint_off PINCONNECTEMPTY */
 	.dbg_wr_v    (),
@@ -3317,9 +3347,13 @@ DSPPC603_cache #(.WRITABLE (1), .LATE_ANSWER (0), .IDXW (DC_IDXW), .WAYS (CACHE_
 	.gnt        (db_gnt),
 	.rvalid     (db_rvalid),
 	.rdata      (db_rdata),
+	/* verilator lint_off PINCONNECTEMPTY */
+	.rerr       (),
+	/* verilator lint_on PINCONNECTEMPTY */
 	.rvalid_wide (db_rwide),
 	.rdata_next (db_rdata_next),
 	.wide_sure  (dc_wide_sure),
+	.unc_load   (dc_unc_load),
 	.slow       (dc_slow),
 	.posted     (dc_posted),
 	.inv_req    (dc_inv_req),
@@ -3336,6 +3370,7 @@ DSPPC603_cache #(.WRITABLE (1), .LATE_ANSWER (0), .IDXW (DC_IDXW), .WAYS (CACHE_
 	.mem_be     (dm_be),
 	.mem_wdata  (dm_wdata),
 	.mem_ack    (dm_ack),
+	.mem_err    (mem_err),
 	.mem_rdata  (mem_rdata),
 	.dbg_wr_v    (dc_dbg_wr_v),
 	.dbg_wr_info (dc_dbg_wr_info),
