@@ -1,13 +1,15 @@
 # Macintosh Performa 6200CD for MiSTer
 
 The goal is to boot a 75 MHz PowerPC 603 Macintosh on the DE10-Nano.
-This repository is at the planning stage. There is no local RTL, Quartus
-project, timing result or bootable core yet.
+The unmodified DSPPC603 has passed a [ROM-free Verilator baseline](docs/cpu.md)
+in an external checkout. Run `bash verilator/baseline.sh` on Linux or WSL
+to reproduce it. There is no local board RTL, Quartus project, timing result
+or bootable core yet.
 
-## First milestone
+## Next milestone
 
-Reproduce the [Pippin CPU baseline](docs/cpu.md) unchanged, then run a
-bounded [6200 ROM trace](docs/rom.md) in Verilator. The first useful
+Test big-endian bus steering, stalls and reset aliases with synthetic
+memory, then run a bounded [6200 ROM trace](docs/rom.md) in Verilator. The first useful
 result is a repeatable reset trace ending at the first unsupported board
 access, with the requesting PC, address, size, byte enables and direction.
 That access decides which part of the [motherboard](docs/board.md) to

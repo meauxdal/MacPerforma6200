@@ -1,21 +1,51 @@
 # PowerPC 603 bring-up
 
-Use Dani Sarfati's [ApplePippin_MiSTer snapshot](https://github.com/danifunker/ApplePippin_MiSTer/commit/28803d10c93b9937a6606fa1f73449a871bb0c1a) at `28803d10c93b9937a6606fa1f73449a871bb0c1a` as the candidate donor. Its [import notes](https://github.com/danifunker/ApplePippin_MiSTer/blob/28803d10c93b9937a6606fa1f73449a871bb0c1a/docs/cpu_import.md) trace the CPU to MacPPC7300's DSPPC604 at `21ba191`. Keep the 603 changes and test harness together. No donor files have been imported or tested here.
+Use Dani Sarfati's [ApplePippin_MiSTer snapshot](https://github.com/danifunker/ApplePippin_MiSTer/commit/28803d10c93b9937a6606fa1f73449a871bb0c1a) at `28803d10c93b9937a6606fa1f73449a871bb0c1a` as the candidate donor. Its [import notes](https://github.com/danifunker/ApplePippin_MiSTer/blob/28803d10c93b9937a6606fa1f73449a871bb0c1a/docs/cpu_import.md) trace the CPU to MacPPC7300's DSPPC604 at `21ba191`. Keep the 603 changes and test harness together. Tests run against an external checkout. No donor RTL or vector files are vendored here.
 
-## First checks without a Mac ROM
+## Reproduce the ROM-free baseline
 
-Work from the pinned upstream checkout on Linux or WSL. The [Makefile](https://github.com/danifunker/ApplePippin_MiSTer/blob/28803d10c93b9937a6606fa1f73449a871bb0c1a/verilator/Makefile) defaults to **604**, so select 603 explicitly. Keep the generated model separate from other checkouts. Run each step individually and record tool versions, elapsed time, exit status and any mismatches. The timeouts below are initial limits, not runtime estimates. A timeout is inconclusive.
+From the repository root on Linux or WSL, run [baseline.sh](../verilator/baseline.sh).
+The first run fetches the pinned Pippin CPU and benches plus the
+[DingusPPC reference](https://github.com/dingusdev/dingusppc/commit/3f070249f2da8f1b951751da427fa1743f2e507d).
+It runs upstream build scripts with two compiler jobs. No Mac firmware is required.
 
 ```sh
-export PIPPIN_BUILD="$PWD/.bench-6200" VJOBS=2
-timeout 30s make -C verilator CPU=603 BUILD="$PIPPIN_BUILD/cpu603" lint
-timeout 120s python3 verilator/run.py --cpu 603 --name FMADD
-timeout 60s python3 verilator/run.py --cpu 603
+bash verilator/baseline.sh           # lint, FMADD, vectors, quick pipeline, CDC
+bash verilator/baseline.sh vectors   # lint and execution units only
+bash verilator/baseline.sh pipeline  # quick pipeline and CDC only
+bash verilator/baseline.sh full      # 20-seed pipeline and CDC only
 ```
 
-The [vector runner](https://github.com/danifunker/ApplePippin_MiSTer/blob/28803d10c93b9937a6606fa1f73449a871bb0c1a/verilator/run.py) needs `vector_dut.sv`, `sim_main.cpp`, the Makefile and `cputest/runs/results_603e_6300_run1.csv`. Verify the filtered run executes nonzero vectors. The [historical baseline](https://github.com/danifunker/ApplePippin_MiSTer/blob/28803d10c93b9937a6606fa1f73449a871bb0c1a/docs/DSPPC603_notes.md) reports 11,524 integer, 64,013 floating-point and 132 undefined divide matches. The 3,955 remaining rows require the pipeline. These data came from a **6300CD with a 603e**, so they cannot validate 6200-specific cache geometry or PVR revision.
+The script checks donor revisions and working trees. Sources, binaries,
+per-stage logs and corresponding `*.log.exit` files live under
+`~/.cache/mac6200/28803d10/`. Exit 124 indicates an inconclusive timeout.
+Run one instance at a time. Use a fresh cache after a toolchain change.
 
-Next, provision the DingusPPC reference (upstream used `3f070249`) and set `DINGUS` to its source tree. Even [run_core.py](https://github.com/danifunker/ApplePippin_MiSTer/blob/28803d10c93b9937a6606fa1f73449a871bb0c1a/verilator/run_core.py) with `--cpu 603 --quick` builds the reference through `verilator/ref/`. Measure that run before scheduling the full suite with wait states, snoops, exceptions and lockstep comparison. Repeat these checks after extraction before changing CPU logic.
+## Observed results
+
+WSL with Verilator 5.032, GNU Make 4.4.1, GCC 15.2 and Python 3.14.4.
+The [upstream Makefile](https://github.com/danifunker/ApplePippin_MiSTer/blob/28803d10c93b9937a6606fa1f73449a871bb0c1a/verilator/Makefile)
+defaults to 604. Always select 603 explicitly. Default Verilator case
+expansion produced two 46 MiB C++ files and compilation exceeded 120 s.
+Using `-fno-case` left the donor source unchanged and reduced a clean
+FMADD build and run to 18–24 s. All three lint targets passed.
+
+| Check | Result |
+|---|---|
+| FMADD subset | 2,600 matches |
+| Execution units | 11,524 integer, 64,013 floating-point and 132 undefined divide matches, zero mismatches |
+| Quick pipeline | 44 checks passed, 214,387 random instructions compared, 35 s with cached binaries |
+| Full pipeline | 82 checks passed, 1,071,375 random instructions compared, 57 s with cached binaries |
+| Additional memory crossing | 5,000 replies, zero errors, final memory matched at 13,334 ps CPU and 10,000 ps memory periods with 30% stalls |
+
+The [vector bench](https://github.com/danifunker/ApplePippin_MiSTer/blob/28803d10c93b9937a6606fa1f73449a871bb0c1a/verilator/sim_main.cpp)
+classifies 1,007 integer and 2,948 floating-point rows as unimplemented
+at the execution-unit boundary. The [pipeline suite](https://github.com/danifunker/ApplePippin_MiSTer/blob/28803d10c93b9937a6606fa1f73449a871bb0c1a/verilator/run_core.py)
+runs the CSV as programs, including memory operations, and separately
+tests snoops, exceptions, interrupts, translation and random lockstep.
+The original 79,624 rows came from a Performa 6300CD with a 603e.
+These checks establish a functional donor baseline. The 6200 PVR revision,
+board behavior, physical clock crossing and 75 MHz timing still need validation.
 
 ## Import boundary
 
