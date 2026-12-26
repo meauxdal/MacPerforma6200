@@ -1,12 +1,13 @@
 // Imported from MacLC475_MiSTer rtl/rate_enable.sv at commit 473d7c7, licensed
-// under the GNU GPL version 2. Unchanged.
+// under the GNU GPL version 2. Changes for this core:
+//  - every register is enabled by ce, and tick is meant to be used under ce
 module rate_enable #(
     parameter integer CLK_HZ = 25_000_000,
     parameter integer RATE_HZ = 1_000
 ) (
     input  clk,
     input  nreset,
-    input  ce,
+    input ce,
     output tick
 );
 
@@ -31,11 +32,11 @@ localparam [ACCW-1:0] STEP = ACCW'(RATE_UNITS);
 localparam [ACCW-1:0] LIMIT = ACCW'(CLOCK_UNITS - RATE_UNITS);
 reg [ACCW-1:0] phase = 0;
 
-assign tick = nreset && ce && (phase >= LIMIT);
+assign tick = nreset && (phase >= LIMIT);
 
-always @(posedge clk) begin
+always @(posedge clk) if (ce) begin
     if (!nreset) phase <= 0;
-    else if (ce) phase <= tick ? phase - LIMIT : phase + STEP;
+    else phase <= tick ? phase - LIMIT : phase + STEP;
 end
 
 endmodule

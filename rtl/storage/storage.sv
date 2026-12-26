@@ -46,6 +46,9 @@ module storage #(
     wire [15:0] s_din;
     wire [2:0]  s_rd, s_wr;
 
+    logic       reset_q = 1;
+    always_ff @(posedge clk) reset_q <= reset;
+
     assign selected = a_sel || s_sel;
     // One access at a time, and ready is up for one clock: a plain OR
     assign ready = a_ready || s_ready;
@@ -53,7 +56,7 @@ module storage #(
     assign rdata = a_ready ? a_rdata : s_rdata;
 
     ata #(.CLK_HZ(CLK_HZ), .DIAG_US(ATA_DIAG_US)) ide (
-        .clk(clk), .reset(reset), .fast(ata_fast),
+        .clk(clk), .reset(reset_q), .fast(ata_fast),
         .bus_valid(bus_valid), .bus_we(bus_we), .bus_addr(bus_addr),
         .bus_wdata(bus_wdata), .bus_be(bus_be),
         .selected(a_sel), .ready(a_ready), .error(a_error), .rdata(a_rdata),
@@ -70,7 +73,7 @@ module storage #(
         .CLK_HZ(CLK_HZ), .CDROM(CDROM), .STALL_US(SCSI_STALL_US),
         .STALL_HOLDS_FOR_IO(SCSI_STALL_HOLDS_FOR_IO)
     ) scsi (
-        .clk(clk), .reset(reset),
+        .clk(clk), .reset(reset_q),
         .bus_valid(bus_valid), .bus_we(bus_we), .bus_addr(bus_addr),
         .bus_wdata(bus_wdata), .bus_be(bus_be),
         .selected(s_sel), .ready(s_ready), .error(s_error), .rdata(s_rdata),

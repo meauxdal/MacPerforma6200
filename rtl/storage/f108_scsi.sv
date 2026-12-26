@@ -44,7 +44,7 @@ module f108_scsi #(
     output logic signed [15:0] cd_left, cd_right
 );
     logic [$clog2(CE_DIV)-1:0] div = 0;
-    logic ce = 0;
+    (* direct_enable *) logic ce = 0;     // an enable, never data
     always_ff @(posedge clk) begin
         ce <= div == 0;
         div <= (div == 0) ? ($clog2(CE_DIV))'(CE_DIV - 1) : div - 1'b1;
@@ -232,7 +232,8 @@ module scsi_slow #(
     parameter STALL_HOLDS_FOR_IO = 1,
     parameter CDROM = 1
 ) (
-    input  logic        clk, ce, reset,
+    input  logic        clk, reset,
+    input  logic        ce,
     input  logic        req, rq_we, rq_dma,
     input  logic [3:0]  rq_reg, rq_be,
     input  logic [31:0] rq_wdata,
@@ -264,6 +265,9 @@ module scsi_slow #(
     logic [3:0]  rs;
     logic [7:0]  wbyte;
     wire  [7:0]  reg_rdata, dma_rdata;
+    wire  [31:0] c_lba;
+    wire  [5:0]  c_blk_cnt;
+    wire  [2:0]  c_rd, c_wr;
     wire         dma_valid, core_drq, core_irq, tc_zero, io_pending;
 
     always_ff @(posedge clk) if (ce) begin
@@ -276,6 +280,11 @@ module scsi_slow #(
         st_wr_r <= strm_valid;
         irq <= core_irq;
         drq <= core_drq;
+        // a request holds until its ack, so a stage here costs only time
+        io_lba <= c_lba;
+        io_blk_cnt <= c_blk_cnt;
+        io_rd <= c_rd;
+        io_wr <= c_wr;
     end
 
     // One access. Data lanes are moved from the lowest address up.
@@ -381,8 +390,8 @@ module scsi_slow #(
         .drq(core_drq), .dma_tc_zero(tc_zero), .io_pending(io_pending),
         .irq(core_irq),
         .img_mounted(mount_r), .img_size(size_r), .img_readonly(mount_ro_r),
-        .io_lba(io_lba), .io_rd(io_rd), .io_wr(io_wr),
-        .io_blk_cnt(io_blk_cnt), .io_ack(ack_r),
+        .io_lba(c_lba), .io_rd(c_rd), .io_wr(c_wr),
+        .io_blk_cnt(c_blk_cnt), .io_ack(ack_r),
         .sd_buff_addr(buff_addr), .sd_buff_dout(buff_dout),
         .sd_buff_din(buff_din), .sd_buff_wr(buff_wr),
         .st_addr(strm_r[28:16]), .st_dout(strm_r[15:0]), .st_wr(st_wr_r),

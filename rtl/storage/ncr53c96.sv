@@ -1,6 +1,7 @@
 // Imported from MacLC475_MiSTer rtl/ncr53c96.sv at commit 473d7c7, licensed
 // under the GNU GPL version 2. Changes for this core:
-//  - everything but the platform side of the sector buffer runs on ce
+//  - everything but the platform side of the sector buffer runs on ce, which
+//    is only ever a clock enable
 //  - a transfer in flight survives a machine reset (plat_half)
 //  - one byte order for sd_buff in simulation and hardware
 //  - without Main's CD-ROM windows, the CD-ROM answers as a one-track data
@@ -89,7 +90,7 @@ module ncr53c96
 (
 	input         clk,
 	input         nreset,
-	input         ce,
+	input ce,
 
 	// register byte access, one per sel pulse
 	input         sel,
@@ -455,8 +456,8 @@ endtask
 //----------------------------------------------------------------------------
 // main
 //----------------------------------------------------------------------------
-wire reg_wr_cyc = ce && sel && write;
-wire reg_rd_cyc = ce && sel && !write;
+wire reg_wr_cyc = sel && write;
+wire reg_rd_cyc = sel && !write;
 // cycles where the register interface itself touches the FIFO (push, pop,
 // or a command that may flush/load it) — the engine chain stands down
 wire fifo_ext   = (reg_wr_cyc && (rs == 4'h2 || rs == 4'h3)) ||
@@ -1344,7 +1345,7 @@ always @(posedge clk) if (ce) begin
 		end
 
 		//---------------------------------------------------- registers
-		if (ce && sel) begin
+		if (sel) begin
 			if (write) begin
 				case (rs)
 				4'h0: begin tc_latch[7:0]  <= wdata; tc_zero <= 0; end

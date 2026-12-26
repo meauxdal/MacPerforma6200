@@ -272,7 +272,7 @@ module ata_disk #(
         hps_start = 0;
         hps_start_wr = dir_wr;
         hps_n = 4'd8;
-        if (!hps_busy && !reset) begin
+        if (!hps_busy) begin
             if (dir_wr) begin
                 hps_n = pend_n;
                 hps_start = pend >= 5'd8 || (flush_all && pend != 0);
@@ -771,8 +771,6 @@ module ata_disk #(
             fetch_left <= 0;
             word <= 0;
             seq_lba <= 0;
-            head_lba <= 0;
-            next_lba <= 0;
         end
     end
 

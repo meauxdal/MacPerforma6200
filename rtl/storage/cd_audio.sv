@@ -1,6 +1,7 @@
 // Imported from MacLC475_MiSTer rtl/cd_audio.sv at commit 473d7c7, licensed
 // under the GNU GPL version 2. Changes for this core:
 //  - runs on ce; CLK_HZ is the rate of ce
+//  - the frame buffer RAM is instantiated, with ce as its clock enable
 //  - one byte order for sd_buff in simulation and hardware
 /* verilator lint_off UNUSEDSIGNAL */
 /* verilator lint_off UNUSEDPARAM */
@@ -56,7 +57,7 @@ module cd_audio #(
 	parameter CLK_HZ = 32'd25_000_000
 )(
 	input             clk,
-	input             ce,
+	input ce,
 	input             rst,       // SYSTEM reset only (survives SCSI bus resets)
 	input             bus_rst,   // SCSI bus reset: stops playback
 
@@ -502,10 +503,8 @@ assign dbg_cdur = {ur_cnt, ur_clks[23:8]};
 
 endmodule
 
-// Minimal simple-dual-port RAM (one write, one registered read) for the
-// frame buffer above -- scsi_dpram would burn two unused mirror arrays per
-// instance (the map.rpt M10K check applies here; see the 2026-07-07
-// BRAM-inference lesson: exactly one write statement per array).
+// Frame buffer: simple dual port block RAM with ce on its own clock enable.
+// Written out because Quartus infers the enable as address logic.
 module cd_sdp #(parameter DW = 16, AW = 12)
 (
 	input           clock,
@@ -514,13 +513,44 @@ module cd_sdp #(parameter DW = 16, AW = 12)
 	input  [DW-1:0] wdata,
 	input           wr,
 	input  [AW-1:0] raddr,
-	output reg [DW-1:0] q
+	output [DW-1:0] q
 );
-// vram_bram's hardware-proven inference recipe (see rtl/vram_bram.sv):
-// forced "M10K" (overrides the small-RAM heuristic that silently turned the
-// 2 Kbit response planes into ~2000 registers each -- fit attempts #1-#3 of
-// this file) + no_rw_check, with write and read in SEPARATE always blocks.
-(* ramstyle = "M10K,no_rw_check" *) reg [DW-1:0] ram [0:(1<<AW)-1];
-always @(posedge clock) if (ce && wr) ram[waddr] <= wdata;
-always @(posedge clock) if (ce) q <= ram[raddr];
+`ifdef VERILATOR
+	reg [DW-1:0] ram [0:(1<<AW)-1];
+	reg [DW-1:0] q_r;
+	assign q = q_r;
+	always @(posedge clock) if (ce) begin
+		if (wr) ram[waddr] <= wdata;
+		q_r <= ram[raddr];
+	end
+`else
+	altsyncram ram
+	(
+		.clock0(clock), .clocken0(ce),
+		.address_a(waddr), .data_a(wdata), .wren_a(wr),
+		.address_b(raddr), .q_b(q),
+		.aclr0(1'b0), .aclr1(1'b0),
+		.addressstall_a(1'b0), .addressstall_b(1'b0),
+		.byteena_a(1'b1), .byteena_b(1'b1),
+		.clock1(1'b1), .clocken1(1'b1), .clocken2(1'b1), .clocken3(1'b1),
+		.data_b({DW{1'b1}}), .eccstatus(), .q_a(),
+		.rden_a(1'b1), .rden_b(1'b1), .wren_b(1'b0)
+	);
+	defparam
+		ram.operation_mode = "DUAL_PORT",
+		ram.width_a = DW, ram.widthad_a = AW, ram.numwords_a = 1 << AW,
+		ram.width_b = DW, ram.widthad_b = AW, ram.numwords_b = 1 << AW,
+		ram.width_byteena_a = 1,
+		ram.address_reg_b = "CLOCK0",
+		ram.outdata_reg_b = "UNREGISTERED",
+		ram.address_aclr_b = "NONE", ram.outdata_aclr_b = "NONE",
+		ram.clock_enable_input_a = "NORMAL",
+		ram.clock_enable_input_b = "NORMAL",
+		ram.clock_enable_output_b = "BYPASS",
+		ram.read_during_write_mode_mixed_ports = "DONT_CARE",
+		ram.ram_block_type = "M10K",
+		ram.power_up_uninitialized = "FALSE",
+		ram.intended_device_family = "Cyclone V",
+		ram.lpm_type = "altsyncram";
+`endif
 endmodule
