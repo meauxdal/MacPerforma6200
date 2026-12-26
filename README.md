@@ -4,8 +4,8 @@ A core for the 75 MHz PowerPC 603 Macintosh of 1995, on the DE10-Nano. It is in 
 
 ## State
 
-- **On a MiSTer**: boots System 7.5.5 from an IDE disk to the Finder, at 60 MHz. Video, sound, keyboard, mouse, SCSI disks, the CD-ROM and the floppy drive work in first tests, and it scores [ten times a Quadra 605](docs/performance.md) in Speedometer's native benchmark mix. See the end of [docs/rom.md](docs/rom.md) for what was tried and how to make a disk that starts.
-- **CPU timing**: a real 6200 runs at 75 MHz. The unmodified CPU reaches about 66 by itself; [docs/cpu-timing.md](docs/cpu-timing.md) has the work in progress. Until it closes, `CPU_60MHZ` in the QSF builds the machine at 60 MHz.
+- **On a MiSTer**: boots System 7.5.5 from an IDE disk to the Finder, at 60 MHz with all timing met (build A03), and at 66.67 MHz in a test build. Video, sound, keyboard, mouse, SCSI disks, the CD-ROM and the floppy drive work in first tests, and it scores [ten to twelve times a Quadra 605](docs/performance.md) in Speedometer's native benchmark mix. See the end of [docs/rom.md](docs/rom.md) for what was tried and how to make a disk that starts.
+- **CPU timing**: a real 6200 runs at 75 MHz. The unmodified CPU reached 66.5 by itself and now reaches about 70; [docs/cpu-timing.md](docs/cpu-timing.md) has the work in progress. Until it closes, `CPU_60MHZ` or `CPU_66MHZ` in the QSF sets a lower clock.
 - **Untested on hardware**: CD audio, the serial port, a PRAM image.
 - **Not there yet**: sound input, the video input.
 
