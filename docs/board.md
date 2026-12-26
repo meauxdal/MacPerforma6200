@@ -8,58 +8,19 @@ Target the **PrimeTime III (343S1189), 16-bit audio** board. [MAME's Cordyceps d
 
 Keep **75 MHz** as the FPGA timing target. For comparison, MAME derives a 37.4272 MHz bus from 31.3344 MHz × 43/36, doubles it to 74.8544 MHz for the CPU, and uses a 15.6672 MHz ATA timing reference. Its SCSI formula gives about 19.956 MHz, while Apple lists 18.75 MHz. Start with configurable enables based on the MAME model and compare both SCSI settings against transfer and interrupt traces. Treat MAME's per-region waits as simulation hypotheses, not verified physical measurements.
 
-## VIA integration
+## What connects to what
 
-[PrimeTime RTL](../rtl/machine/primetime.sv) decodes byte accesses in
-`50000000–50001FFF` and `50002000–50003FFF`, mirrored across bits 23–18.
-Bits 12–9 select the register. VIA1 accepts a full word read with one
-strobe and replicates the register byte across the four lanes. The
-Performa ROM uses this form to poll IFR. Other multi-byte requests fail
-without issuing a strobe. The [VIA1 donor](https://github.com/meauxdal/MacLC475_MiSTer/blob/874381825054336cb5a2948c8ffce90cdebc2c3c/rtl/via6522.sv)
-is Gideon Zweijtzer's GPL 3.0 implementation. The simulation runner checks
-its Git blob ID and keeps the file outside this repository. A fractional
-enable produces a 783.36 kHz E clock at 75 MHz. The falling edge samples
-the request once and the following cycle returns registered data.
+[Capella](../rtl/machine/capella.sv) splits the CPU's requests three ways. RAM, ROM and the L2 diagnostic windows go to one memory port that moves a line at a time, the frame buffer goes to Valkyrie, and everything else is a single beat on a 32-bit I/O bus. A line never reaches the I/O bus, so a speculative fill touches no device. Empty expansion space (`A0000000–EFFFFFFF`, `FA000000–FEFFFFFF`, and the comm slot at `50F0A000`) answers with a bus error, which the 603 takes as a machine check; the ROM uses that to find cards. Any other unclaimed address reads zero, as MAME has it.
 
-The second window follows the [Quadra pseudo-VIA register layout](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/devices/machine/pseudovia.cpp)
-and [PrimeTime wiring](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/iosb.cpp).
-It responds independently of E. The bench checks the volume-down reset
-latch, interrupt enable masks, simultaneous slot and SCSI events, and a
-sound edge concurrent with flag clearing. The legacy reset modes hold VIA1 inputs
-at PA=`80`, PB=`08`, handshake pins high, and VIA2 sources idle.
+A device sees `bus_valid` with address, byte enables and data until it answers with `ready`; the beat commits on that clock, once. [machine6200.sv](../rtl/machine/machine6200.sv) joins the board, the video chip and the disks, and is the same on the FPGA and in simulation.
 
-With Cuda enabled, VIA1 PB3 reads TREQ and PB4/PB5 drive TACK/TIP,
-with undriven host outputs pulled high. Cuda drives the external CB1
-clock and shares CB2 with VIA1 through the GPIO output enables.
-[The Cuda wrapper](../rtl/machine/cuda_link.sv) uses the 75 MHz fabric
-clock and the donor MCU's fractional clock enable. The reset bench powers
-Cuda independently and waits for it to assert and release host reset before
-starting the PPC. External ADB devices, persistent storage, and runtime
-system reset and NMI are outside this checkpoint.
-
-Cuda's I²C bus now connects to [the DFAC II register interface](../rtl/machine/dfac2_i2c.sv)
-at 7-bit address `6F`. SDA is pulled low by either device and SCL is
-driven by Cuda. The target uses the Performa 6200CD reset values and
-write masks documented in [MAME's DFAC II model](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/dfac2.cpp).
-This covers the digital register interface with neither audio jack
-connected. Audio processing and the Valkyrie I²C target remain open.
-
-The reset bench prioritizes VIA2 at IPL 2 over VIA1 at IPL 1.
-[Capella's interrupt model](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/capella.cpp)
-latches a PPC interrupt on a change to the 68k IPL, including a return
-to zero. The pending bit is readable and cleared by writing the low
-byte at `5300001F`. The inverted IPL is at `53000027`. A synthetic ROM
-enables the VIA1 T1 interrupt and checks the PPC external interrupt
-vector, IPL readback and Capella acknowledgement. The Cuda startup ROM
-trace checks completion by polling VIA1.
-
-## Transaction boundary
-
-Model transactions before pin timing. The 603 side has a 64-bit data bus, 4 MB ROM and 256 KB L2. Capella bridges to a 32-bit 68040 bus. F108 controls RAM and includes **IDE**, SCC and SCSI. Plan for PrimeTime III to handle I/O sizing and byte steering, including longword accumulation for SCSI. Keep IDE in the F108 design even if an external SCSI disk boots first.
-
-Start with one outstanding request, 8 MB RAM and L2 bypassed. Keep the CPU adapter separate from address decode. Log address, width, byte enables, direction, data, target and completion. For each device, derive the allowed access widths and side effects from the ROM trace. Report unmapped accesses with the issuing PC. Treat the ROM and cache control registers as a separate requirement even while L2 is bypassed.
-
-**First test** — use a byte-array RAM reference and an I/O FIFO that counts reads and writes. Verify big-endian byte, halfword and word accesses at each lane, split transfers across words where the CPU permits them, and line fills/writebacks with stalls. Confirm that each accepted I/O beat changes the FIFO exactly once, no speculative line fill reaches a device, and unsupported accesses terminate deterministically.
+- **Overlay**: RAM is hidden until the first read of `410xxxxx`.
+- **L2**: only its diagnostic windows exist, at `51000000` and `52000000`, in main memory behind the ROM. There is no second-level cache yet.
+- **Interrupts**: the 68K levels are SCC 4, VIA2 2 and VIA1 1. Any change of level, a drop to zero included, interrupts the PPC until it is acknowledged at `5300001F`.
+- **VIA2 slot lines**: bit 6 is Valkyrie's blanking interrupt, bit 4 the IDE disk.
+- **Time**: VIA1's CA1 gets 60 Hz, the 603's time base 9.3568 MHz, a quarter of the bus clock.
+- **Cuda**: firmware 341S0788 (2.37). A real 6200 has 341S0060 (2.40), which answered the ROM's first commands the same way in an early trial.
+- **I²C**: DFAC II at `6F` keeps registers only; Valkyrie's dot clock is at `28`.
 
 ## Donors and acceptance checks
 

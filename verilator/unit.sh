@@ -10,6 +10,7 @@ declare -A sources=(
     [tb_asc_pt3]="rtl/machine/asc_pt3.sv $io"
     [tb_capella]="rtl/machine/capella.sv"
     [tb_primetime]="rtl/machine/primetime.sv $io"
+    [tb_sdram]="rtl/sdram.sv"
     [tb_dfac2_i2c]="rtl/machine/dfac2_i2c.sv"
 )
 run() {
