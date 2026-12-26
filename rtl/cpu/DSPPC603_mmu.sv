@@ -100,6 +100,8 @@ module DSPPC603_mmu
 	input  logic [31:0] d_sum_b,
 	input  logic        d_sum_ci,
 	input  logic        d_sum_direct,
+	input  logic [19:0] d_held_page0, d_held_page1, d_held_page_next,   // its page is one of these
+	input  logic        d_held_is_next, d_held_is_1,
 	input  logic [29:0] d_addr_held,          // d_addr when not d_sum_direct, from registers (no adder in front)
 	input  logic [3:0]  d_be,
 	input  logic [31:0] d_wdata,
@@ -364,6 +366,8 @@ always_ff @(posedge clk) begin
 	// the bus page is its look-ahead page whenever that descriptor starts.
 	if (~reset & d_req & ~d_sum_direct & (d_addr != d_addr_held))
 		$fatal(1, "held data address differs from the bus address");
+	if (~reset & ~d_sum_direct & (d_addr_held[29:10] != (d_held_is_next ? d_held_page_next : d_held_is_1 ? d_held_page1 : d_held_page0)))
+		$fatal(1, "the held page's choice differs from the held address");
 	if (~reset & d_req_held & d_fresh & (d_addr_held[29:10] != d_page_q))
 		$fatal(1, "a held request's page is not the one read");
 	if (CANDIDATE_D_ADDR & ~reset & d_pre & d_req)
@@ -412,7 +416,9 @@ always_comb
 	for (int n = 0; n < DXL_N; n++) begin
 		d_cached_live[n]  = d_cached_valid[n] & (d_cached_dr[n] == msr_dr) & (d_cached_pr[n] == msr_pr);
 		d_match_dir[n]    = d_cached_live[n] & d_sum_page_eq(d_cached_page[n]);
-		d_match_held[n]   = d_cached_live[n] & (d_addr_held[29:10] == d_cached_page[n]);
+		d_match_held[n]   = d_cached_live[n] &
+		                    (d_held_is_next ? (d_held_page_next == d_cached_page[n]) :
+		                     d_held_is_1    ? (d_held_page1 == d_cached_page[n]) : (d_held_page0 == d_cached_page[n]));
 		d_cached_match[n] = d_sum_direct ? d_match_dir[n] : (d_match_q[n] & d_cached_live[n]);
 	end
 wire d_cached_hit = |d_cached_match;

@@ -223,6 +223,7 @@ logic [32:0] gpr_lvt;
 (* ramstyle = "M10K, no_rw_check" *) logic [63:0] fpr_a [32];
 (* ramstyle = "M10K, no_rw_check" *) logic [63:0] fpr_b [32];
 (* ramstyle = "M10K, no_rw_check" *) logic [63:0] fpr_c [32];
+(* ramstyle = "M10K, no_rw_check" *) logic [63:0] fpr_s [32];     // read by a store's frS field
 logic [31:0] cr;
 logic [31:0] xer;
 logic [31:0] lr;
@@ -654,7 +655,7 @@ assign fetch_source_word = (fetch_count != 3'd0) ? fetch_queue[fetch_head] :
                     {if2_pc, if_rdata, if2_pred, if_srr1, if2_btb, if_fault, if2_way, if2_cnt, if2_itt, if2_itt_idx, if2_fold,
                      if2_cf, if2_cf_kind, if2_cf_bo, if2_cf_bi, if2_cf_bh, if2_cf_tgt};
 
-assign if_req  = ~reset & ~fetch_full & ~far_q;
+assign if_req  = ~fetch_full & ~far_q;
 // little-endian mode: an instruction fetch's address munged (XOR 4)
 wire       le_on   = (LE_MODE != 0) & msr[0];
 wire [2:0] le_inst = {le_on, 2'b00};
@@ -1725,26 +1726,30 @@ wire        id_fp_store = (id_insn[31:28] == 4'b1101) | (id_insn[31:26] == 6'd31
 // Three single-read copies give Quartus a simple dual-port RAM per operand.
 // Forward a same-edge write/read collision and the current WB value.
 wire [31:0] fpr_read_insn = fetch_word.insn;
-wire fpr_read_store = (fpr_read_insn[31:28] == 4'b1101) | (fpr_read_insn[31:26] == 6'd31);
 wire [4:0] fpr_read_a = fpr_read_insn[20:16];
-wire [4:0] fpr_read_b = fpr_read_store ? fpr_read_insn[25:21] : fpr_read_insn[15:11];
+// (each copy by a fixed field, the choice of B's made in ID, as for the GPRs)
+wire [4:0] fpr_read_b = fpr_read_insn[15:11];
+wire [4:0] fpr_read_s = fpr_read_insn[25:21];
 wire [4:0] fpr_read_c = fpr_read_insn[10:6];
-logic [63:0] fpr_ram_a, fpr_ram_b, fpr_ram_c, fpr_collision_value;
+logic [63:0] fpr_ram_a, fpr_ram_b, fpr_ram_c, fpr_ram_s, fpr_collision_value;
 logic [63:0] fpr_held_a, fpr_held_b, fpr_held_c;
 logic fpr_held;
-logic fpr_collision_a, fpr_collision_b, fpr_collision_c;
+logic fpr_collision_a, fpr_collision_b, fpr_collision_c, fpr_collision_s;
 wire fpr_write = wb_valid & wb_rd_wr & wb_rd[6];
 always_ff @(posedge clk) begin
 	fpr_ram_a <= fpr_a[fpr_read_a];
 	fpr_ram_b <= fpr_b[fpr_read_b];
 	fpr_ram_c <= fpr_c[fpr_read_c];
+	fpr_ram_s <= fpr_s[fpr_read_s];
 	if (fpr_write) begin
 		fpr_a[wb_rd[4:0]] <= wb_value;
 		fpr_b[wb_rd[4:0]] <= wb_value;
 		fpr_c[wb_rd[4:0]] <= wb_value;
+		fpr_s[wb_rd[4:0]] <= wb_value;
 	end
 	fpr_collision_a <= fpr_write & (wb_rd[4:0] == fpr_read_a);
 	fpr_collision_b <= fpr_write & (wb_rd[4:0] == fpr_read_b);
+	fpr_collision_s <= fpr_write & (wb_rd[4:0] == fpr_read_s);
 	fpr_collision_c <= fpr_write & (wb_rd[4:0] == fpr_read_c);
 	fpr_collision_value <= wb_value;
 end
@@ -1754,7 +1759,8 @@ wire [63:0] id_fa = (fpr_write & (wb_rd[4:0] == id_insn[20:16])) ? wb_value :
                    fpr_collision_a ? fpr_collision_value : fpr_ram_a;
 wire [63:0] id_fb = (fpr_write & (wb_rd[4:0] == id_frb)) ? wb_value :
                    fpr_held ? fpr_held_b :
-                   fpr_collision_b ? fpr_collision_value : fpr_ram_b;
+                   id_fp_store ? (fpr_collision_s ? fpr_collision_value : fpr_ram_s) :
+                                 (fpr_collision_b ? fpr_collision_value : fpr_ram_b);
 wire [63:0] id_fc = (fpr_write & (wb_rd[4:0] == id_insn[10:6])) ? wb_value :
                    fpr_held ? fpr_held_c :
                    fpr_collision_c ? fpr_collision_value : fpr_ram_c;
@@ -2243,7 +2249,7 @@ DSPPC603_fpu #(.OPERAND_REG (FPU_OPERAND_REG)) fpu
 	.no_early   (fp_trap_on),
 	.req_valid  (fpu_req),
 	.req_ready  (fpu_ready),
-	.req_own    (~ex_fp_elig),
+	.req_own    (~exq.elig),
 	.req_simple (fpu_req_simple),
 	.pipe_ok    (fpu_pipe_ok),
 	.ctl        (ex_dec.fc),
@@ -3024,8 +3030,11 @@ always_ff @(posedge clk)
 // their OR.
 wire [31:0] zs_a = ex_dec.ic.inv_a ? ~op_a : op_a;
 wire        zs_ci = (ex_dec.ic.cin == CIN_ONE) | ((ex_dec.ic.cin == CIN_CA) & xer[29]);
-wire        int_sum_zero = ((zs_a ^ op_b) == {zs_a[30:0] | op_b[30:0], zs_ci});
-wire int_zero_flat = (ex_rs[6] & int_sum_zero) | (ex_rs[7] & ~(|int_log)) | (ex_rs[8] & (ex_dec.ic.sh_reg ? ~(|rot_res_q) : int_rot_imm_zero)) |
+// (kept one level of logic a bit, for a balanced reduction behind it)
+(* keep = "true" *) wire [31:0] zs_bad = zs_a ^ op_b ^ {zs_a[30:0] | op_b[30:0], zs_ci};
+wire        int_sum_zero = ~(|zs_bad);
+(* keep = "true" *) wire [31:0] int_log_k = int_log;
+wire int_zero_flat = (ex_rs[6] & int_sum_zero) | (ex_rs[7] & ~(|int_log_k)) | (ex_rs[8] & (ex_dec.ic.sh_reg ? ~(|rot_res_q) : int_rot_imm_zero)) |
                      (ex_rs[9] & op_a[31]) | (ex_rs[10] & ~(|int_exts)) |
                      (ex_rs[11] & ~(|int_mul_lo)) | (ex_rs[12] & ~(|int_mul_hi)) | (ex_rs[13] & ~(|int_div_q));
 wire int_neg_flat  = (ex_rs[6] & int_sum[31]) | (ex_rs[7] & int_log[31]) | (ex_rs[8] & (ex_dec.ic.sh_reg ? rot_res_q[31] : int_rot_imm_neg)) |
@@ -3423,7 +3432,8 @@ end
 // ============================================================================
 logic        mu_resp;
 logic        mu_resp_hit, mu_resp_miss;
-logic        mu_held_same;
+logic        mu_held_same, mu_held_is_next, mu_held_is_1;
+logic [19:0] mu_held_page0, mu_held_page1, mu_held_page_next;
 logic        mu_req_dir, mu_req_held, mu_rv_hit, mu_rv_miss;
 logic        dc_hit, dc_rv_hit, dc_rv_miss, dc_rwide_hit;    // the data cache's answer before the choice of the way
 logic [CACHE_WAYS-1:0]       dc_way_sel;
@@ -3478,6 +3488,11 @@ DSPPC603_mem_unit #(.WAYS (CACHE_WAYS)) mem_unit
 	.dbus_ea     (mu_ea),
 	.dbus_direct (mu_direct),
 	.dbus_addr_held (mu_addr_held),
+	.held_page0     (mu_held_page0),
+	.held_page1     (mu_held_page1),
+	.held_page_next (mu_held_page_next),
+	.held_is_next   (mu_held_is_next),
+	.held_is_1      (mu_held_is_1),
 	.dbus_be     (mu_be),
 	.dbus_wdata  (mu_wdata),
 	.dbus_wide   (mu_wide),
@@ -3574,6 +3589,11 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.d_sum_ci    (1'b0),
 	.d_sum_direct (mu_direct),
 	.d_addr_held (mu_addr_held),
+	.d_held_page0     (mu_held_page0),
+	.d_held_page1     (mu_held_page1),
+	.d_held_page_next (mu_held_page_next),
+	.d_held_is_next   (mu_held_is_next),
+	.d_held_is_1      (mu_held_is_1),
 	.d_be        (mu_be),
 	.d_wdata     (mu_wdata),
 	.d_wide      (mu_wide),

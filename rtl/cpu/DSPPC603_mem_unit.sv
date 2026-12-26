@@ -71,6 +71,10 @@ module DSPPC603_mem_unit
 	output logic [29:0] dbus_addr,
 	output logic [31:0] dbus_ea,     // original byte address of a held bus operation
 	output logic        dbus_direct, // dbus_addr is addr itself (this cycle's request, passed through)
+	// ... and its page as a choice of three, so that each can be matched first:
+	// the next word's, else descriptor 0's or 1's
+	output logic [19:0] held_page0, held_page1, held_page_next,
+	output logic        held_is_next, held_is_1,
 	output logic [29:0] dbus_addr_held, // dbus_addr when it is not: from the descriptor's registers only
 	output logic [3:0]  dbus_be,
 	output logic [31:0] dbus_wdata,  // in the answer's cycle, from the descriptor (the cache reads it then)
@@ -199,6 +203,11 @@ assign dbus_kind  = saved ? c.kind : kind;
 assign dbus_ea    = c.addr;
 assign dbus_direct = ~(saved | ahead_second | ahead_wait);
 assign dbus_addr_held = ahead_wait ? desc[~cp].addr[31:2] : (second | ahead_second) ? c.next_word : c.addr[31:2];
+assign held_page0     = desc[0].addr[31:12];
+assign held_page1     = desc[1].addr[31:12];
+assign held_page_next = c.next_word[29:10];
+assign held_is_next   = ~ahead_wait & (second | ahead_second);
+assign held_is_1      = cp ^ ahead_wait;
 assign dbus_addr  = dbus_direct ? addr[31:2] : dbus_addr_held;
 assign dbus_be    = bus_touch ? 4'b0000 : second ? bewin[3:0] : bewin[7:4];
 assign dbus_wdata = (state == S_RSP1) ? wwin[31:0] : wwin[63:32];

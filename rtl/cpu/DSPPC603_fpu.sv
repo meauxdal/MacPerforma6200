@@ -795,7 +795,8 @@ function automatic logic [6:0] l_of(input fctl_t cc, input logic t, input logic 
 endfunction
 wire [6:0] l_of0   = l_of(n_c, tiny0, under0, ipos0, drop0[6:0]);
 wire [6:0] l_of1   = l_of(n_c, tiny1, under1, ipos1, drop1[6:0]);
-wire       shf_need = v_n & ~n_c.sp & (n_c.int_ | (tiny & ~n_c.en[B_UE]));
+// (tiny for either place of the top: a shift too many finds the same bits)
+wire       shf_need = v_n & ~n_c.sp & (n_c.int_ | ((tiny0 | tiny1) & ~n_c.en[B_UE]));
 wire [4:0] tc_of0  = (under0 > 14'sd24) ? 5'd24 : under0[4:0];
 wire [4:0] tc_of1  = (under1 > 14'sd24) ? 5'd24 : under1[4:0];
 wire signed [13:0] top_up0 = top0 + (n_c.sgl ? 14'sd192 : 14'sd1536);
@@ -1419,8 +1420,23 @@ assign resp_own   = fin_v ? fin_own : simple_rdy;
 // ---- response --------------------------------------------------------------
 // An enabled invalid operation or zero divide leaves the target register and
 // the result class alone.
-wire done_vx       = |(fin_set & VX_ALL);
-wire done_suppress = (done_vx & fin_en[B_VE]) | (fin_set[B_ZX] & fin_en[B_ZE]);
+// (found as the answer's registers are loaded: it chooses whether the result
+// is written, so what is forwarded from it)
+function automatic logic suppress_of(input logic [31:0] set, input logic [7:0] en);
+	suppress_of = ((|(set & VX_ALL)) & en[B_VE]) | (set[B_ZX] & en[B_ZE]);
+endfunction
+logic fin_supp;
+wire  done_suppress = fin_supp;
+always_ff @(posedge clk) begin
+	if (~hold & v_r)  fin_supp <= suppress_of(r_c.sp ? sp_out.set : {23'd0, rnd_set[B_VXCVI], 8'd0}, r_c.en);
+	if (hand_sp)      fin_supp <= suppress_of(sp_set, f_c.en);
+	if (hand_rsq)     fin_supp <= 1'b0;
+end
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & fin_v & ~fin_compare & (fin_supp != suppress_of(fin_set, fin_en)))
+		$fatal(1, "the registered suppression of the result differs");
+/* synthesis translate_on */
 wire [31:0] done_fpscr = fpscr_update({fpscr_in[31:8], fin_en}, fin_set, 1'b1,
                                       fin_fr & ~done_suppress, fin_fi & ~done_suppress,
                                       fin_fprf_we & ~done_suppress, fprf_of(fin_result, fin_den));

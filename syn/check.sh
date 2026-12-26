@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Fit the CPU alone on the DE10-Nano's FPGA and list its slowest paths.
-# Usage (Git Bash): bash syn/check.sh NAME [MHZ [SEED]]
+# Usage (Git Bash): bash syn/check.sh NAME [MHZ [SEED [QSF_LINE...]]]
+# QSF lines are added last, so they override the settings below.
 # Sources are copied into syn/build/NAME first, so later edits do not leak
 # into a running fit. Every port but the clock is a virtual pin.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 name=$1 mhz=${2:-75} seed=${3:-1}
+extra=("${@:4}")
 bin=${QUARTUS_BIN:-/c/intelFPGA_lite/17.0/quartus/bin64}
 dir="$root/syn/build/$name"
 rm -rf "$dir"
@@ -35,6 +37,7 @@ Q
     grep -o 'DSPPC603[A-Za-z0-9_]*\.sv' "$root/rtl/cpu/DSPPC603.qip" |
         sed 's|.*|set_global_assignment -name SYSTEMVERILOG_FILE src/&|'
     echo 'set_global_assignment -name SYSTEMVERILOG_FILE src/check_core.sv'
+    if ((${#extra[@]})); then printf "%s\n" "${extra[@]}"; fi
 } > check_core.qsf
 printf 'QUARTUS_VERSION = "17.0"\nPROJECT_REVISION = "check_core"\n' > check_core.qpf
 awk -v m="$mhz" 'BEGIN { printf "create_clock -name clk -period %.3f [get_ports clk]\nderive_clock_uncertainty\n", 1000/m }' > check.sdc
