@@ -4,7 +4,7 @@
 //  Integer divider: 32 / 32, signed or unsigned, two quotient bits per
 //  clock, the dividend's leading zero pairs skipped, and the quotient's
 //  leading zero digits that the divisor's size guarantees (5 to 21 clocks
-//  from start to done; a 603 takes 37)
+//  from start to done; a 603e takes 20, a 603 37)
 //
 //  The architecture leaves the quotient undefined for a zero divisor and for
 //  0x80000000 / -1. This divider returns what a real PowerPC 603e (Performa

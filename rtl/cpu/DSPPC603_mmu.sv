@@ -87,6 +87,7 @@ module DSPPC603_mmu
 	// or not; a miss, a fault or a walk starts from the held one (75 MHz)
 	input  logic        d_req_dir,
 	input  logic        d_req_held,
+	input  logic        d_held_same,          // d_req_held: the same request was presented in the last cycle
 	input  logic        d_dir_we,             // the direct request's d_we, and whether it is dcbz
 	input  logic        d_dir_line,
 	input  logic        d_we,
@@ -312,7 +313,8 @@ logic               i_stale, d_stale;
 logic [3:0]         i_sr_seg;
 wire                i_fresh  = (i_page_q == i_addr[31:12]) & (i_sr_seg == i_page_q[19:16]) &
                                ~i_stale & ~i_tlb_collision;
-wire                d_fresh  = (d_addr_held[29:10] == d_page_q) & ~d_stale & ~d_tlb_collision;   // (a held request's)
+// (a held request's, presented in the last cycle: d_page_q is its page)
+wire                d_fresh  = d_held_same & ~d_stale & ~d_tlb_collision;
 logic               d_rd;                          // read the DTLB for d_page now
 wire [TLB_BITS-1:0] d_idx    = d_page[TLB_BITS-1:0];
 
@@ -359,6 +361,8 @@ always_ff @(posedge clk) begin
 	// the bus page is its look-ahead page whenever that descriptor starts.
 	if (~reset & d_req & ~d_sum_direct & (d_addr != d_addr_held))
 		$fatal(1, "held data address differs from the bus address");
+	if (~reset & d_req_held & d_fresh & (d_addr_held[29:10] != d_page_q))
+		$fatal(1, "a held request's page is not the one read");
 	if (CANDIDATE_D_ADDR & ~reset & d_pre & d_req)
 		if (d_ea_next[31:12] != d_page)
 			$fatal(1, "candidate data page differs from accepted descriptor");
@@ -396,17 +400,23 @@ logic [19:0] d_cached_page [DXL_N];
 logic [DXL_N-1:0] d_cached_dr, d_cached_pr;
 logic [1:0] d_cached_next;                 // round-robin replacement
 // (matched apart for the direct request, by its adder's operands, and for the
-// held one, from registers)
+// held one, from registers, a cycle ahead: d_match_q is the match of the
+// address presented in the last cycle, good for a held request that was it)
+logic d_install;
+logic [DXL_N-1:0] d_match_q;
 logic [DXL_N-1:0] d_cached_live, d_match_dir, d_match_held, d_cached_match;
 always_comb
 	for (int n = 0; n < DXL_N; n++) begin
 		d_cached_live[n]  = d_cached_valid[n] & (d_cached_dr[n] == msr_dr) & (d_cached_pr[n] == msr_pr);
 		d_match_dir[n]    = d_cached_live[n] & d_sum_page_eq(d_cached_page[n]);
 		d_match_held[n]   = d_cached_live[n] & (d_addr_held[29:10] == d_cached_page[n]);
-		d_cached_match[n] = d_sum_direct ? d_match_dir[n] : d_match_held[n];
+		d_cached_match[n] = d_sum_direct ? d_match_dir[n] : (d_match_q[n] & d_cached_live[n]);
 	end
 wire d_cached_hit = |d_cached_match;
-wire d_held_hit   = |d_match_held;
+wire d_held_hit   = d_held_same & (|(d_match_q & d_cached_live));
+always_ff @(posedge clk)
+	for (int n = 0; n < DXL_N; n++)
+		d_match_q[n] <= d_install ? (d_cached_next == n[1:0]) : d_sum_direct ? d_match_dir[n] : d_match_held[n];
 xl_t d_hit_load, d_hit_store;
 logic [31:0] d_cached_sr;
 always_comb begin
@@ -676,8 +686,9 @@ wire [31:0]  d_dar_now = (d_addr == d_ea[31:2]) ? d_ea : d_ea_w;
 // The CPU's translation-changing redirects (rfi, mtmsr, the BAT, SDR1 and SR
 // writes, isync, tlbie, exceptions) and SR/TLB writes invalidate them all; a
 // mispredicted branch keeps them.
+assign d_install = (d_state == D_IDLE) & d_req_held & ~d_held_hit & d_lookup_ready;
 always_ff @(posedge clk) begin
-	if ((d_state == D_IDLE) & d_req_held & ~d_held_hit & d_lookup_ready) begin
+	if (d_install) begin
 		d_cached_page[d_cached_next] <= d_page_q;
 		d_cached_dr[d_cached_next] <= msr_dr;
 		d_cached_pr[d_cached_next] <= msr_pr;
@@ -705,10 +716,12 @@ always_comb
 		                  ~(d_dir_line & (d_cached_load[n].wimg[3] | d_cached_load[n].wimg[2]));
 	end
 wire d_ok_dir = |(d_match_dir & d_ok_vec_dir);
-wire d_ok_hit = |(d_match_held & d_ok_vec);
+wire d_ok_hit = d_held_same & (|(d_match_q & d_cached_live & d_ok_vec));
 /* synthesis translate_off */
 always_ff @(posedge clk) begin
-	if (~reset & d_req & d_cached_hit & ((d_sum_direct ? d_ok_dir : d_ok_hit) != dxl.ok))
+	if (~reset & d_req_held & d_held_same & ((d_match_q & d_cached_live) != d_match_held))
+		$fatal(1, "a held request's registered match differs from the compare");
+	if (~reset & d_req & (d_req_dir | d_held_same) & d_cached_hit & ((d_sum_direct ? d_ok_dir : d_ok_hit) != dxl.ok))
 		$fatal(1, "the per-entry ok differs from the translation's");
 	if (~reset & ((d_req_dir & (d_req_held | ~d_sum_direct)) | (d_req_held & d_sum_direct)))
 		$fatal(1, "a data request is both direct and held");

@@ -63,6 +63,7 @@ module DSPPC603_mem_unit
 	output logic        rden,        // ... a word that is a denormal single (lfs: an aligned word, the cache's as it is)
 
 	output logic        dbus_req_dir, dbus_req_held, // dbus_req: this cycle's request passed through, or a descriptor's
+	output logic        dbus_held_same,  // the held request was on the bus in the last cycle too (direct or held)
 	output logic        dbus_req,
 	output logic        dbus_we,
 	output DSPPC603_pkg::ck_t dbus_kind,
@@ -141,11 +142,16 @@ wire       two_words = cp ? two_words1 : two_words0;
 // Present the candidate first word throughout its response phase, so the
 // returning cache hit never selects an address before MMU translation.
 // A two-word fallback returns to S_REQ0 before accepting the next access.
-wire second = (state == S_REQ1) | (state == S_RSP1);
+wire second = (state == S_REQ1);
 wire saved = second | (state == S_HOLD0);
 // (behind an access under way: its last word's answer, which a grant implies,
 // the cache taking a request then only as it answers; checked below)
-wire first_slot = ~qv & ((state == S_REQ0) | ((state == S_RSP0) & (~two_words | dbus_sure)));
+wire last_word  = ((state == S_RSP0) & (~two_words | dbus_sure)) | (state == S_RSP1);
+wire first_slot = ~qv & ((state == S_REQ0) | last_word);
+// The bus address may name what will be asked next, so that its page is
+// matched by then: the second word, or the descriptor waiting
+wire ahead_second = (state == S_RSP0) & ~last_word;
+wire ahead_wait   = qv & last_word;
 wire [31:0] bus_ea = saved ? c.addr : addr;
 wire [3:0] bus_nbytes = saved ? c.nbytes : nbytes;
 wire [2:0] bus_n = bus_nbytes[2:0];
@@ -187,16 +193,25 @@ wire [7:0]  bewin = bus_nbytes[3] ? 8'hFF : (ones >> bus_ea[1:0]);
 // the accepted operation waits in MEM with its saved descriptor.
 assign req_ready  = ~qv;
 assign pending_ungranted = (state == S_HOLD0);
-assign final_q    = (((state == S_RSP0) & (~two_words | dbus_sure)) | (state == S_RSP1)) & ~dbus_unc_load;
+assign final_q    = last_word & ~dbus_unc_load;
 assign dbus_req_dir  = ~reset & req_valid & first_slot;
 assign dbus_req_held = ~reset & ((state == S_HOLD0) | (state == S_REQ1));
 assign dbus_req   = dbus_req_dir | dbus_req_held;
+always_ff @(posedge clk) dbus_held_same <= dbus_req | ahead_second | ahead_wait;
+/* synthesis translate_off */
+logic [29:0] held_addr_q;
+always_ff @(posedge clk) begin
+	held_addr_q <= dbus_addr;
+	if (~reset & dbus_req_held & dbus_held_same & (dbus_addr != held_addr_q))
+		$fatal(1, "a held request said to be the last cycle's is not");
+end
+/* synthesis translate_on */
 assign dbus_we    = saved ? c.we : we;
 assign dbus_kind  = saved ? c.kind : kind;
-assign dbus_addr  = second ? c.next_word : saved ? c.addr[31:2] : addr[31:2];
 assign dbus_ea    = bus_ea;
-assign dbus_direct = ~second & ~saved;
-assign dbus_addr_held = second ? c.next_word : c.addr[31:2];
+assign dbus_direct = ~(saved | ahead_second | ahead_wait);
+assign dbus_addr_held = ahead_wait ? desc[~cp].addr[31:2] : (second | ahead_second) ? c.next_word : c.addr[31:2];
+assign dbus_addr  = dbus_direct ? addr[31:2] : dbus_addr_held;
 assign dbus_be    = bus_touch ? 4'b0000 : second ? bewin[3:0] : bewin[7:4];
 assign dbus_wdata = (state == S_RSP1) ? wwin[31:0] : wwin[63:32];
 // A wide request never crosses a cache line or a translation page. The
@@ -283,7 +298,7 @@ always_ff @(posedge clk)
 	if (~reset) begin
 		if (resp_valid != (dbus_rvalid & (dbus_fault | ((state == S_RSP0) & (~two_words | dbus_rwide)) | (state == S_RSP1))))
 			$fatal(1, "the memory unit's answer from its halves differs");
-		if (dbus_req_dir & dbus_gnt & (state == S_RSP0) & ~resp_valid)
+		if (dbus_req_dir & dbus_gnt & (state != S_REQ0) & ~resp_valid)
 			$fatal(1, "a request was granted behind an access that has not answered");
 	end
 /* synthesis translate_on */

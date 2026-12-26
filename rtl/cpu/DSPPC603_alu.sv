@@ -73,18 +73,24 @@ always_comb begin
 end
 
 // ---- logic -----------------------------------------------------------------
-logic [31:0] log_b;
-logic [31:0] log_raw;
+logic [3:0]  log_b;
+logic [3:0]  log_raw;
 logic [31:0] log_res;
 
+// (as a truth table of the two bits, made from the control alone: one level
+// of logic behind the operands)
+logic [3:0] log_tt;      // indexed by {a, b}
 always_comb begin
-	log_b = ctl.log_inv_b ? ~b : b;
-	case (ctl.log_op)
-		LOG_OR:  log_raw = a | log_b;
-		LOG_XOR: log_raw = a ^ log_b;
-		default: log_raw = a & log_b;
-	endcase
-	log_res = ctl.log_inv_out ? ~log_raw : log_raw;
+	for (int i = 0; i < 4; i++) begin
+		log_b[i] = i[0] ^ ctl.log_inv_b;
+		case (ctl.log_op)
+			LOG_OR:  log_raw[i] = i[1] | log_b[i];
+			LOG_XOR: log_raw[i] = i[1] ^ log_b[i];
+			default: log_raw[i] = i[1] & log_b[i];
+		endcase
+		log_tt[i] = log_raw[i] ^ ctl.log_inv_out;
+	end
+	for (int i = 0; i < 32; i++) log_res[i] = log_tt[{a[i], b[i]}];
 end
 
 // ---- rotate and mask -------------------------------------------------------

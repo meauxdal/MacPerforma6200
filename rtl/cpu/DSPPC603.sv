@@ -341,6 +341,21 @@ logic        ex_valid;
 logic [31:0] ex_pc;
 logic [31:0] ex_insn;
 dec_t        ex_dec;
+// What EX's handshake asks of the operation, found in ID and registered with
+// it (75 MHz: these decodes were in front of EX's and so ID's enables)
+typedef struct packed {
+	logic is_int, is_fpu;   // the unit
+	logic use_b;            // operand B is a register
+	logic slow;             // a trap, a string's first operation, mfsrin, mtsrin: two cycles
+	logic fsys;             // writes FPSCR without the FPU
+	logic sync;
+	logic simple;           // an FP move or select
+	logic elig;             // may leave into the completion queue, MSR and x_pre permitting
+	logic bad;              // drops the instruction whatever it does: a failed fetch, illegal, privileged, FP off
+	logic tmiss;            // the fetch did not go to a bc's or b's target
+} exq_t;
+exq_t        exq;
+logic [31:0] ex_btgt;       // that target
 logic        ex_ill;        // not an instruction this core implements
 logic        ex_isi;
 logic [31:0] ex_isi_info;
@@ -1675,7 +1690,50 @@ end
 //  EX
 // ============================================================================
 // ---- operands, forwarded from MEM and WB ------------------------------------
-wire ex_use_b = ex_dec.rb_rd & ~ex_dec.b_imm;
+wire ex_use_b = exq.use_b;
+function automatic logic srin_of(input dec_t d);   // mfsrin, mtsrin
+	srin_of = d.rb_rd & (d.unit != UNIT_ALU) & (d.unit != UNIT_MUL) & (d.unit != UNIT_DIV) & (d.unit != UNIT_FPU) &
+	          ((d.sys == SYS_MFSR) | (d.sys == SYS_MTSR));
+endfunction
+// a + b == k without the sum: every bit's carry in, a ^ b ^ k, must be the
+// carry out of the bit below as k says it
+function automatic logic sum_is(input logic [31:0] a, input logic [31:0] b, input logic [31:0] k);
+	logic [31:0] c;
+	c = (a & b) | ((a | b) & ~k);
+	sum_is = ((a ^ b ^ k) == {c[30:0], 1'b0});
+endfunction
+wire [31:0] id_br_base = id_dec.br_aa ? 32'd0 : id_pc;
+function automatic exq_t exq_of(input dec_t d);   // (d: ID's operation; the rest is the instruction's)
+	exq_of.is_int = (d.unit == UNIT_ALU) | (d.unit == UNIT_MUL) | (d.unit == UNIT_DIV);
+	exq_of.is_fpu = (d.unit == UNIT_FPU);
+	exq_of.use_b  = d.rb_rd & ~d.b_imm;
+	exq_of.slow   = d.trap | (d.str_bytes != 7'd0) | srin_of(d);
+	exq_of.fsys   = d.fpscr_wr & (d.unit != UNIT_FPU);
+	exq_of.sync   = (id_insn[31:26] == 6'd31) & (id_insn[10:1] == 10'd598);
+	exq_of.simple = (d.unit == UNIT_FPU) & fp_simple_of(d.fc.op);
+	exq_of.elig   = (d.unit == UNIT_FPU) & ~fp_simple_of(d.fc.op) & d.frd_wr & ~id_seq_miss & ~id_fold & ~id_cf &
+	                id_first & (id_last | ~id_dec.valid);
+	exq_of.bad    = id_isi | ~id_dec.valid | id_x_spr | (d.priv & msr[MSR_PR]) | (d.fp_use & ~msr[MSR_FP]);
+	exq_of.tmiss  = id_cf ? ({id_cf_tgt, 2'b00} != id_pred) : ~sum_is(id_br_base, id_dec.imm, id_pred);
+endfunction
+wire id_seq_miss = ~sum_is(id_pc, id_cf ? 32'd8 : 32'd4, id_pred);
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid) begin
+		if ((exq.is_int != ((ex_dec.unit == UNIT_ALU) | (ex_dec.unit == UNIT_MUL) | (ex_dec.unit == UNIT_DIV))) |
+		    (exq.is_fpu != (ex_dec.unit == UNIT_FPU)) | (exq.use_b != (ex_dec.rb_rd & ~ex_dec.b_imm)) |
+		    (exq.slow != (ex_dec.trap | (ex_dec.str_bytes != 7'd0) | srin_of(ex_dec))) |
+		    (exq.fsys != (ex_dec.fpscr_wr & (ex_dec.unit != UNIT_FPU))) |
+		    (exq.sync != ((ex_insn[31:26] == 6'd31) & (ex_insn[10:1] == 10'd598))) |
+		    (exq.simple != (is_fpu & fp_simple_of(ex_dec.fc.op))) |
+		    (exq.elig != (is_fpu & ex_dec.frd_wr & ~fp_simple_of(ex_dec.fc.op) & ~seq_miss & ~ex_fold & ~ex_cf & ex_first & ex_last)))
+			$fatal(1, "a decode registered with EX's operation differs from its own");
+		if (exq.bad != (x_isi | x_priv | x_ill | x_fpu))
+			$fatal(1, "the registered reason to drop EX's instruction differs");
+		if ((is_br | ex_cf) & (br_kind == BR_IMM) & (exq.tmiss != (br_target != ex_pred)))
+			$fatal(1, "the registered branch target miss differs from the compare");
+	end
+/* synthesis translate_on */
 
 // Which operand comes from MEM's newer slot or from WB is decided a cycle
 // ahead, from what those will hold (fwd_*, below), so that the operand
@@ -1818,13 +1876,13 @@ always_ff @(posedge clk)
 		$fatal(1, "the queue's FP register bitmap differs from its entries");
 /* synthesis translate_on */
 // sync waits until a posted store (one memory must get) is in memory
-wire ex_sync = (ex_insn[31:26] == 6'd31) & (ex_insn[10:1] == 10'd598);
+wire ex_sync = exq.sync;
 wire ex_stall_ops = completion_dependency | mo_dep | (mem_load & (fa_ld | fb_ld | fc_ld | ffa_mem | ffb_mem | ffc_mem)) |
                     (ex_sync & dc_posted) |
                     (wb_fden & ((ffa_wb & ~ffa_mem) | (ffb_wb & ~ffb_mem) | (ffc_wb & ~ffc_mem)));
 
 // ---- integer unit ----------------------------------------------------------
-wire is_int = (ex_dec.unit == UNIT_ALU) | (ex_dec.unit == UNIT_MUL) | (ex_dec.unit == UNIT_DIV);
+wire is_int = exq.is_int;
 
 logic        int_resp;
 logic [31:0] int_result;
@@ -1883,7 +1941,7 @@ DSPPC603_int_unit int_unit
 );
 
 // ---- floating-point unit ---------------------------------------------------
-wire is_fpu = (ex_dec.unit == UNIT_FPU);
+wire is_fpu = exq.is_fpu;
 
 logic [3:0]  fpu_cr;
 logic        fpu_cmp;
@@ -1921,11 +1979,10 @@ always_ff @(posedge clk) fpu_flush_q <= fpu_flush & ~reset;
 // it (no redirect can leave with it), the queue with room. Its result,
 // FPSCR effects and CR1 commit at the pop as an operation admitted from ID
 // does; everything behind it then runs in EX, in order with MEM.
-assign ex_fp_elig = (COMPLETION_QUEUE != 0) & ex_valid & is_fpu & ex_dec.frd_wr & ~fp_simple_of(ex_dec.fc.op) &
-                    ~fp_trap_on & msr[MSR_FP] & ~seq_miss & ~ex_fold & ~ex_cf & ex_first & ex_last & ~x_pre;
+assign ex_fp_elig = (COMPLETION_QUEUE != 0) & ex_valid & exq.elig & ~fp_trap_on & ~x_pre;
 assign completion_push_ex = ex_fp_elig & ex_fpu_req & fpu_ready & ~fpu_req_simple &
                             (completion_count < 4'd8) & ~mem_fault & ~reset;
-wire fp_commit_ex = ex_fpu_taken | fp_simple_of(ex_dec.fc.op);
+wire fp_commit_ex = ex_fpu_taken | exq.simple;
 /* synthesis translate_off */
 always_ff @(posedge clk)
 	if (~reset & ex_leave & ~ex_abort & is_fpu & (fp_commit_ex == completion_push_ex))
@@ -1986,7 +2043,7 @@ end
 // and the FPSCR arithmetic off the redirect's path). With traps off (Mac
 // OS's normal state) they take one cycle, as before.
 logic fsys_held, fsys_fex_q;
-wire  fsys_chk = ex_valid & ex_dec.fpscr_wr & ~is_fpu & fp_trap_on;
+wire  fsys_chk = ex_valid & exq.fsys & fp_trap_on;
 // tw and twi, and a string instruction's first operation, likewise take a
 // second cycle: their exception (the trap's compare; the string's crossing,
 // from the adder's high bits) is then decided from a register, so that
@@ -1995,10 +2052,7 @@ wire  fsys_chk = ex_valid & ex_dec.fpscr_wr & ~is_fpu & fp_trap_on;
 logic slow_held, trap_hit_q;
 // (mfsrin and mtsrin too: their segment register's number, from rB, is
 // then a register, not the forwarded operand in front of the result)
-wire  srin     = ex_dec.rb_rd & (ex_dec.unit != UNIT_ALU) & (ex_dec.unit != UNIT_MUL) &
-                 (ex_dec.unit != UNIT_DIV) & (ex_dec.unit != UNIT_FPU) &
-                 ((ex_dec.sys == SYS_MFSR) | (ex_dec.sys == SYS_MTSR));
-wire  slow_chk = ex_valid & (ex_dec.trap | (ex_dec.str_bytes != 7'd0) | srin);
+wire  slow_chk = ex_valid & exq.slow;
 // A record-form rotate or shift by a register count (slw., srw., sraw., rlwnm.:
 // rare) takes a second cycle: the first registers the rotator's result
 // (rot_res_q), the second commits CR0 from it, so that a forwarded count's
@@ -2131,7 +2185,7 @@ always_comb begin
 	case (br_kind)
 		BR_LR:   br_target = {lr[31:2], 2'b00};
 		BR_CTR:  br_target = {ctr[31:2], 2'b00};
-		default: br_target = ex_cf ? {ex_cf_tgt, 2'b00} : (ex_dec.br_aa ? 32'd0 : ex_pc) + ex_dec.imm;
+		default: br_target = ex_btgt;     // (added up in ID)
 	endcase
 end
 
@@ -2228,7 +2282,10 @@ always_ff @(posedge clk) begin
 end
 // (the fetch went elsewhere: both candidates compared with the prediction
 // beside the branch decision, which then only selects; rfi redirects anyway)
-wire        tgt_miss  = (br_target != ex_pred);
+// (each kind's target compared apart: a bc's and b's in ID)
+wire        lr_miss   = ({lr[31:2], 2'b00} != ex_pred);
+wire        ctr_miss  = ({ctr[31:2], 2'b00} != ex_pred);
+wire        tgt_miss  = (br_kind == BR_LR) ? lr_miss : (br_kind == BR_CTR) ? ctr_miss : exq.tmiss;
 // (the sequential case's compare is made in ID and registered with the
 // operation: it was in front of the FP push into the completion queue, so of
 // ex_done and ex_leave; the 66 MHz work, 2026-10-24)
@@ -2428,8 +2485,15 @@ wire [3:0] sr_idx = ex_dec.rb_rd ? srin_idx_q : ex_insn[19:16];
 // conditions that do not need the instruction to execute
 logic mchk_pend;                 // a data transaction ended in a bus error (mem_err)
 wire irq_mchk = ex_first & mchk_pend;
-wire irq_ext  = ex_first & msr[MSR_EE] & irq_in;
-wire irq_dec  = ex_first & msr[MSR_EE] & dec_pending & ~irq_in;
+// (registered with MSR[EE], which only changes with a redirect: EX is empty in
+// the cycle after one, while these still say what they did)
+logic irq_ext_q, irq_dec_q;
+always_ff @(posedge clk) begin
+	irq_ext_q <= msr[MSR_EE] & irq_in & ~reset;
+	irq_dec_q <= msr[MSR_EE] & dec_pending & ~irq_in & ~reset;
+end
+wire irq_ext  = ex_first & irq_ext_q;
+wire irq_dec  = ex_first & irq_dec_q;
 wire x_isi    = ex_isi;
 wire fpe_pend = ex_first & fpscr[30] & fp_trap_on;      // FEX was already set when traps were enabled
 // an SPR the 604 does not have is an illegal instruction in either mode
@@ -2456,7 +2520,12 @@ end
 wire x_priv   = ex_dec.priv & msr[MSR_PR] & ~x_spr;
 wire x_ill    = ex_ill | x_spr;
 wire x_fpu    = ex_dec.fp_use & ~msr[MSR_FP];
-assign x_pre  = irq_mchk | irq_ext | irq_dec | x_isi | fpe_pend | x_priv | x_ill | x_fpu;
+assign x_pre  = exq.bad | (ex_first & (mchk_pend | irq_ext_q | irq_dec_q | (fpscr[30] & fp_trap_on)));
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid & (x_pre != (irq_mchk | irq_ext | irq_dec | x_isi | fpe_pend | x_priv | x_ill | x_fpu)))
+		$fatal(1, "x_pre differs from its reasons");
+/* synthesis translate_on */
 
 // conditions that come out of executing it: a trap instruction compares in
 // the ALU and its TO field tests the flags
@@ -2924,7 +2993,9 @@ always_ff @(posedge clk) begin
 		ex_first <= id_first;
 		ex_last  <= id_last | ~id_dec.valid;
 		ex_pred  <= id_pred;
-		ex_seq_miss_q <= (id_pred != (id_cf ? id_pc + 32'd8 : id_pc + 32'd4));
+		ex_seq_miss_q <= id_seq_miss;
+		exq      <= exq_of(id_uop);
+		ex_btgt  <= id_cf ? {id_cf_tgt, 2'b00} : id_br_base + id_dec.imm;
 		ex_btb   <= id_btb;
 		// The preceding EX commits CR at this edge; MEM and queued ALUs cannot
 		// change it. Select the branch condition from that registered state in
@@ -3104,6 +3175,7 @@ end
 // ============================================================================
 logic        mu_resp;
 logic        mu_resp_hit, mu_resp_miss;
+logic        mu_held_same;
 logic        mu_req_dir, mu_req_held, mu_rv_hit, mu_rv_miss;
 logic        dc_hit, dc_rv_hit, dc_rv_miss, dc_rwide_hit;    // the data cache's answer before the choice of the way
 logic [CACHE_WAYS-1:0]       dc_way_sel;
@@ -3149,6 +3221,7 @@ DSPPC603_mem_unit #(.WAYS (CACHE_WAYS)) mem_unit
 	.rden        (mu_rden),
 	.dbus_req_dir (mu_req_dir),
 	.dbus_req_held (mu_req_held),
+	.dbus_held_same (mu_held_same),
 	.dbus_req    (mu_req),
 	.dbus_we     (mu_we),
 	.dbus_kind   (mu_kind),
@@ -3239,6 +3312,7 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.d_ea_next   (ex_ea),
 	.d_req_dir   (mu_req_dir),
 	.d_req_held  (mu_req_held),
+	.d_held_same (mu_held_same),
 	.d_dir_we    (ex_dec.mem_wr),
 	.d_dir_line  (ex_zero),
 	.d_we        (mu_we),
