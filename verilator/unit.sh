@@ -12,6 +12,7 @@ declare -A sources=(
     [tb_primetime]="rtl/machine/primetime.sv $io"
     [tb_sdram]="rtl/sdram.sv"
     [tb_l2_cache]="rtl/machine/l2_cache.sv"
+    [tb_rates]="rtl/io/adb_device.sv rtl/io/se30_adb_dev.v rtl/host/cuda_pram_host.sv"
     [tb_dfac2_i2c]="rtl/machine/dfac2_i2c.sv"
 )
 run() {

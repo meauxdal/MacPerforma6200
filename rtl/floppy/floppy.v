@@ -55,7 +55,8 @@ module floppy (
   // ------------------------------------------------------- the SWIM2
   wire [3:0] ph_out, ph_oe;
   wire [3:0] ph_pin = (ph_oe & ph_out) | ~ph_oe;
-  wire       enbl1_n, enbl2_n, wrdata, wrreq_n, rd;
+  wire       enbl1_n, enbl2_n, wrdata, wrreq_n;
+  reg        rd;                       // a register between drive and chip
   lc475_swim2 swim (
     .clk(clk), .c16_en(swim_en), .reset_n(mac_reset_n && flp_reset_n),
     .sel(sel), .strobe(sel), .rw(rw), .rs(addr), .wdata(wdata), .rdata(rdata),
@@ -71,7 +72,7 @@ module floppy (
   wire        trk_we, trk_wbit, arc_done, arc_side, arc_whole;
   wire [17:0] trk_cells, arc_start, arc_end;
   wire        drv_sense;
-  assign rd = enbl1_n ? 1'b1 : drv_sense;
+  always @(posedge clk) rd <= enbl1_n ? 1'b1 : drv_sense;
 
   // /WRTPRT, which also gates the drive's recording.  A change of write_en
   // waits for 0.67 s with nothing recorded, so it never cuts into a write;

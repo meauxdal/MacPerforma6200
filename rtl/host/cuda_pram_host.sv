@@ -36,7 +36,7 @@ reg         pram_ena = 0;              // ... and loaded, so it takes saves
 reg         pram_dirty = 0;            // the guest wrote PRAM since the last save
 reg         pram_load_pending = 0, pram_flush_pending = 0;
 // the three timers count milliseconds from one shared prescaler
-reg  [15:0] pram_ms_div = 0;
+reg  [19:0] pram_ms_div = 0;
 wire        pram_ms = (pram_ms_div == SYS_CLK_HZ / 1000 - 1);
 reg  [11:0] pram_settle = 0;           // eager-flush settle timer
 reg  [11:0] pram_ld_wd = 0;            // load watchdog
@@ -70,7 +70,7 @@ always @(posedge clk) begin
 		old_pmnt <= img_mounted;
 		old_clear <= clear;
 		if (clear && !old_clear) pram_clr_pending <= 1'b1;
-		pram_ms_div <= pram_ms ? 16'd0 : pram_ms_div + 1'b1;
+		pram_ms_div <= pram_ms ? 20'd0 : pram_ms_div + 1'b1;
 
 		if (pram_wr_stb) pram_dirty <= 1'b1;
 

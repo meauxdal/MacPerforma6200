@@ -22,13 +22,19 @@ module cuda_link #(
     input  logic [24:0] ps2_mouse
 );
     logic adb_line, adb_release;
+    // The lines from outside pass a register, a clock's delay on signals
+    // that move in microseconds.
+    logic tip_q, tack_q, data_q, sda_q, adb_q;
+    always_ff @(posedge clk)
+        {tip_q, tack_q, data_q, sda_q, adb_q} <= reset ? 5'h1f :
+            {tip, tack, via_data_release, i2c_sda_release, adb_release};
     cuda_board #(.CLK_HZ(CLK_HZ), .HOST_STORAGE(HOST_STORAGE), .ROM_FILE(ROM_FILE)) board (
         .clk, .power_reset_n(!reset), .ce(1'b1),
         .timestamp, .pram_h_we, .pram_h_addr, .pram_h_wdata, .pram_h_rdata,
         .pram_wr_stb, .storage_ready,
-        .tip, .tack, .via_data_release,
-        .adb_device_release(adb_release), .adb_power_n(1'b1), .fast_reset_n(1'b1),
-        .external_reset_n(1'b1), .external_nmi_n(1'b1), .iic_data_release(i2c_sda_release),
+        .tip(tip_q), .tack(tack_q), .via_data_release(data_q),
+        .adb_device_release(adb_q), .adb_power_n(1'b1), .fast_reset_n(1'b1),
+        .external_reset_n(1'b1), .external_nmi_n(1'b1), .iic_data_release(sda_q),
         .adb_line, .treq, .via_clock, .via_data, .reset_n(host_reset_n), .nmi_n,
         .iic_data(i2c_sda), .iic_clock(i2c_scl)
     );

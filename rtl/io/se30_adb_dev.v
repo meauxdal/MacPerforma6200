@@ -64,7 +64,7 @@
 `timescale 1ns/1ps
 
 module se30_adb_engine #(
-  parameter  [15:0] CLK_KHZ     = 16'd31334, // clk_sys, in kHz
+  parameter  [17:0] CLK_KHZ     = 18'd31334, // clk_sys, in kHz
   parameter  [3:0] DEF_ADDR     = 4'd2,
   parameter  [7:0] DEF_HANDLER  = 8'd2,
   parameter  [7:0] ALT_HANDLER  = 8'd3,     // the other handler ID it supports
@@ -92,11 +92,11 @@ module se30_adb_engine #(
 );
 
   // ---------------------------------------------------------- the us tick
-  reg [15:0] acc = 0;
+  reg [17:0] acc = 0;
   reg        us = 0;
   always @(posedge clk) begin
-    if (acc + 16'd1000 >= CLK_KHZ) begin acc <= acc + 16'd1000 - CLK_KHZ; us <= 1; end
-    else begin acc <= acc + 16'd1000; us <= 0; end
+    if (acc + 18'd1000 >= CLK_KHZ) begin acc <= acc + 18'd1000 - CLK_KHZ; us <= 1; end
+    else begin acc <= acc + 18'd1000; us <= 0; end
   end
 
   // ---------------------------------------------------------- the line
@@ -275,7 +275,7 @@ endmodule
 //   not have (the PC Menu key, the keypad's lack of '=') send nothing.
 
 module se30_adb_kbd #(
-  parameter [15:0] CLK_KHZ = 16'd31334
+  parameter [17:0] CLK_KHZ = 18'd31334
 ) (
   input         clk,
   input         reset,
@@ -420,7 +420,7 @@ endmodule
 //   the 100 per inch of handler 1.
 
 module se30_adb_mouse #(
-  parameter [15:0] CLK_KHZ = 16'd31334
+  parameter [17:0] CLK_KHZ = 18'd31334
 ) (
   input         clk,
   input         reset,

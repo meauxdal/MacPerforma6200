@@ -29,7 +29,7 @@ module adb_device #(parameter integer CLK_HZ = 25_000_000) (
 	output wire [63:0] debug_mouse,
 	output wire [15:0] debug_mouse_listen
 );
-	localparam [15:0] CLK_KHZ = 16'(CLK_HZ / 1000);
+	localparam [17:0] CLK_KHZ = 18'(CLK_HZ / 1000);
 
 	wire        kbd_pull, mouse_pull;
 	wire [15:0] kbd_dbg, mouse_dbg;
