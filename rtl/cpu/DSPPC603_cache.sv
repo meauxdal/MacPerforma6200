@@ -208,8 +208,7 @@ endgenerate
 // ---- the request in hand ---------------------------------------------------
 typedef enum logic [3:0] {
 	S_SWEEP,     // invalidating every set (after reset, inval_all)
-	S_IDLE,
-	S_LOOK,      // the set is out: hit or miss
+	S_LOOK,      // the set is out: hit or miss; or idle (r_v)
 	S_UNC,       // a word on the memory port, cache untouched
 	S_WB,        // writing a line back: the victim, or what a cache instruction or snoop named
 	S_FILL,      // reading the line
@@ -222,6 +221,12 @@ typedef enum logic [3:0] {
 } state_t;
 
 state_t      state;
+// Whether S_LOOK has a request to look at. The state says nothing of a grant,
+// which only this one register waits for (75 MHz: the grant, behind EX's add
+// and the MMU's page compare, was in front of the whole state machine).
+logic        r_v;
+wire         idle = (state == S_LOOK) & ~r_v;
+wire         look = (state == S_LOOK) & r_v;
 // A cache-inhibited word store (device registers, the frame buffer) is
 // answered at once and written from here while the cache goes on; whatever
 // next wants the memory port (a miss, a write-back, an uncached access, a
@@ -292,7 +297,7 @@ always_comb begin
 	for (int w = 0; w < WAYS; w++) landed_any_data |= |landed_data_wq[w];
 end
 always_ff @(posedge clk)
-	if (~reset & ((state == S_LOOK) | (state == S_SNOOP)) & (|landed_tag_wq | landed_any_data) & (landed_set != (landed_idx == r_idx)))
+	if (~reset & (look | (state == S_SNOOP)) & (|landed_tag_wq | landed_any_data) & (landed_set != (landed_idx == r_idx)))
 		$fatal(1, "the colliding write's set match differs");
 /* synthesis translate_on */
 always_comb
@@ -316,14 +321,14 @@ assign dbg_wr_addr = {tag_wd.tag, wr_idx, pending_wword};
 assign dbg_wr_data = pending_st;
 /* synthesis translate_off */
 always_ff @(posedge clk)
-	if (~reset & wr_pend & ((state == S_LOOK) | (state == S_SNOOP)) & (pending_set_match != (wr_idx_q == r_idx)))
+	if (~reset & wr_pend & (look | (state == S_SNOOP)) & (pending_set_match != (wr_idx_q == r_idx)))
 		$fatal(1, "the pending write's set match differs");
 /* synthesis translate_on */
 /* synthesis translate_off */
 logic [IDXW-1:0] rd_idx_q;
 always_ff @(posedge clk) begin
 	rd_idx_q <= rd_idx;
-	if (~reset & ((state == S_LOOK) | (state == S_SNOOP)) & (rd_idx_q != r_idx))
+	if (~reset & (look | (state == S_SNOOP)) & (rd_idx_q != r_idx))
 		$fatal(1, "the set answered is not the set read");
 end
 /* synthesis translate_on */
@@ -346,7 +351,7 @@ logic [WAYS-1:0] hit_w;
 (* keep = "true" *) wire landed_tag_hit = WRITABLE && landed_tag.valid && landed_tag.tag == r_tag;
 /* synthesis translate_off */
 always_ff @(posedge clk)
-	if (~WRITABLE & ~reset & ((state == S_LOOK) | (state == S_SNOOP)) &
+	if (~WRITABLE & ~reset & (look | (state == S_SNOOP)) &
 	    ((forward_pending & (|wr_tag_we) & wr_tag_wd.valid) | ((|landed_tag_we) & landed_tag.valid)))
 		$fatal(1, "the read-only cache's lookup met a write that is no invalidation");
 /* synthesis translate_on */
@@ -424,9 +429,9 @@ assign rdata_next = LATE_ANSWER ? ans_data_next_q : ans_data_next;
 // (S_UANS's word stands in every way, and every way is chosen)
 wire ans_other = (state == S_UANS);
 assign lookup_hit = hit;
-assign rv_hit     = ((state == S_LOOK) & ans_hit)  | ans_other;
-assign rv_miss    = ((state == S_LOOK) & ans_miss) | ans_other;
-assign rwide_hit  = (state == S_LOOK) & k_word & ~r_ci & enable & wide_hit;
+assign rv_hit     = (look & ans_hit)  | ans_other;
+assign rv_miss    = (look & ans_miss) | ans_other;
+assign rwide_hit  = look & r_wide_ok;
 always_comb
 	for (int w = 0; w < WAYS; w++) begin
 		way_sel[w]       = hit_w[w] | (state == S_UANS);
@@ -477,7 +482,7 @@ wire [31:0] pending_word      = pend_2nd0 ? pending_wn : pending_st;
 wire [31:0] pending_word_next = pend_2nd1 ? pending_wn : pending_st;
 /* synthesis translate_off */
 always_ff @(posedge clk)
-	if (~reset & (state == S_LOOK))
+	if (~reset & look)
 		for (int w = 0; w < WAYS; w++)
 			if (((wr_data_we[w] & pend_w0) != (forward_pending & wr_data_we[w] & wr_wwe[word_bit])) |
 			    ((wr_data_we[w] & pend_w1) != (forward_pending & wr_data_we[w] & wr_wwe[word_bit_next])) |
@@ -528,7 +533,7 @@ wire ans_miss = k_word ? (WRITABLE & r_we & ~post_v & (r_ci | ~enable | lock | r
                 ~enable ? 1'b1 : ~(k_zero | k_icbi);
 /* synthesis translate_off */
 always_ff @(posedge clk)
-	if (~reset & (state == S_LOOK) & (ans_now != ans_now_c))
+	if (~reset & look & (ans_now != ans_now_c))
 		$fatal(1, "the cache's flat answer differs from its cases");
 /* synthesis translate_on */
 // A wide word request (no snoop) is answered wide when it is cached: not
@@ -537,11 +542,11 @@ always_ff @(posedge clk)
 // at again, then answered wide. From the request's registers only.
 // (registered with the request, as unc_load: they are in MEM's room; HID0
 // does not change under a request)
-logic r_sure, r_unc_load;
+logic r_sure, r_unc_load, r_wide_ok;     // (r_wide_ok: wide, if it hits)
 assign wide_sure = r_sure;
 /* synthesis translate_off */
 always_ff @(posedge clk)
-	if (~reset & (state == S_LOOK) &
+	if (~reset & look &
 	    ((r_sure != (WRITABLE & k_word & wide_hit & ~r_ci & enable & ~lock & ~(r_we & r_wt) & ~r_snoop)) |
 	     (r_unc_load != (WRITABLE & ~r_we & (r_ci | ~enable)))))
 		$fatal(1, "a request's registered kind differs from its fields");
@@ -553,13 +558,13 @@ wire [7:0] st_wwe_next = 8'd1 << (3'd6 - r_word);
 // A cached word hit can admit the next request. Writes to the same set are
 // covered by forwarding; a write-through store still waits for memory.
 wire wr_sclash = wr_pend & (snoop_addr[IDXW+4:5] == wr_idx_q);
-wire word_hit = (state == S_LOOK) & k_word & hit & ~unc & (~r_we | ~r_wt) & ~r_snoop;
+wire word_hit = look & k_word & hit & ~unc & (~r_we | ~r_wt) & ~r_snoop;
 // (an uncached word's answer from its register takes the next request too)
-wire can_take = ((state == S_IDLE) | word_hit | (state == S_UANS)) & ~snoop_req & ~inval_all & ~inval_pend;
+wire can_take = (idle | word_hit | (state == S_UANS)) & ~snoop_req & ~inval_all & ~inval_pend;
 assign gnt = can_take & req;
-wire payload_take = (state == S_IDLE) | word_hit | ((state == S_UANS) & ~snoop_req);
-wire payload_snoop = (state == S_IDLE) & snoop_req;   // a snoop's registers instead (it wins, when it goes)
-assign slow = (state != S_IDLE) & (state != S_LOOK);
+wire payload_take = idle | word_hit | ((state == S_UANS) & ~snoop_req);
+wire payload_snoop = idle & snoop_req;   // a snoop's registers instead (it wins, when it goes)
+assign slow = (state != S_LOOK);
 
 // the posted write: taken by a word store that memory must get (cache-
 // inhibited, write-through, the cache off) found in S_LOOK while the buffer
@@ -570,9 +575,9 @@ assign slow = (state != S_IDLE) & (state != S_LOOK);
 // covers one word, the memory unit sends the second. (Never in a cycle
 // that takes the next request:
 // word_hit leaves these out.)
-wire post_take = WRITABLE & (state == S_LOOK) & k_word & r_we & ~post_v & (unc | (enable & hit & r_wt & ~wide_hit));
+wire post_take = WRITABLE & look & k_word & r_we & ~post_v & (unc | (enable & hit & r_wt & ~wide_hit));
 wire post_drv  = post_v & (state != S_UNC) & (state != S_WB) & (state != S_FILL);
-wire look_port = (state == S_LOOK) & ~post_take &
+wire look_port = look & ~post_take &
                  (unc ? 1'b1 :
                   enable & (k_word ? (hit ? (WRITABLE & r_we & r_wt) : 1'b1) :
                             k_zero ? (~hit & victim_dirty) :
@@ -595,10 +600,10 @@ always_comb begin
 	l_dwide   = 1'b0;
 	// Read the candidate set even if it is not granted. Only a granted
 	// request consumes that read; preserve a dirty victim before replacing it.
-	rd_idx    = (state == S_IDLE) ? (snoop_req ? snoop_addr[IDXW+4:5] : addr[IDXW+4:5]) :
-	            ((state == S_LOOK) | (state == S_UANS)) ? addr[IDXW+4:5] : r_idx;
-	rd_word   = (state == S_IDLE) ? (snoop_req ? 3'd0 : addr[4:2]) :
-	            ((state == S_LOOK) | (state == S_UANS)) ? addr[4:2] : r_word;
+	rd_idx    = idle ? (snoop_req ? snoop_addr[IDXW+4:5] : addr[IDXW+4:5]) :
+	            (look | (state == S_UANS)) ? addr[IDXW+4:5] : r_idx;
+	rd_word   = idle ? (snoop_req ? 3'd0 : addr[4:2]) :
+	            (look | (state == S_UANS)) ? addr[4:2] : r_word;
 	// the word and the next: word k is the odd RAM's slot k/2 if k is odd,
 	// else the even RAM's; the next one is the other RAM's, slot (k+1)/2 in
 	// the even one (a wide access never starts at word 7)
@@ -626,7 +631,7 @@ always_comb begin
 		tag_we = '1;
 	end
 
-	S_LOOK: begin
+	S_LOOK: if (r_v) begin
 		if (unc) ans_now_c = post_take;                    // -> S_UNC, or posted (answered now)
 		else if (~enable) ans_now_c = 1'b1;                 // a cache instruction with the cache off
 		else if (k_word & hit) begin
@@ -764,7 +769,7 @@ end
 
 /* synthesis translate_off */
 always_ff @(posedge clk) begin
-	if (~reset & (state == S_LOOK))
+	if (~reset & look)
 		for (int w = 0; w < WAYS; w++) begin
 			if (forward_pending & wr_data_we[w] & wr_wwe[word_bit] &
 			    (pending_word != wr_data_wd[255 - 32*r_word -: 32]))
@@ -779,7 +784,7 @@ end
 /* synthesis translate_on */
 
 always_ff @(posedge clk) begin
-	if ((state == S_LOOK) | (state == S_SNOOP)) wb_tag <= tag_q[wsel].tag;
+	if (look | (state == S_SNOOP)) wb_tag <= tag_q[wsel].tag;
 	// the line to write back: slot s of both RAMs is read at the end of
 	// the cycle with wb_slot s, and taken in the next
 	if (state == S_WBREAD) begin
@@ -793,7 +798,7 @@ always_ff @(posedge clk) begin
 	else wb_slot <= 3'd0;
 	if (inval_all) inval_pend <= 1'b1;
 	// the store's data, for S_UNC: it is presented in the lookup's cycle
-	if (state == S_LOOK) r_wdata <= wdata;
+	if (look) r_wdata <= wdata;
 
 	// The request's payload is taken in every cycle a request could be (the
 	// cache idle, or answering a word hit that leaves for S_IDLE or the next
@@ -816,41 +821,39 @@ always_ff @(posedge clk) begin
 		r_wt         <= wt;
 		r_sure       <= WRITABLE & ~payload_snoop & (kind == CK_WORD) & wide & (addr[4:2] != 3'd7) &
 		                ~ci & enable & ~lock & ~(we & wt);
+		r_wide_ok    <= ~payload_snoop & (kind == CK_WORD) & wide & (addr[4:2] != 3'd7) & ~ci & enable;
 		r_unc_load   <= WRITABLE & (payload_snoop | ~we) & (ci | ~enable);
 	end
 
+	r_v <= gnt | (state == S_RETRY) | ((state == S_PWAIT) & ~post_v);
 	case (state)
 	S_SWEEP: begin
 		sweep_idx <= sweep_idx + 1'd1;
-		if (sweep_idx == IDXW'(SETS-1)) state <= S_IDLE;
+		if (sweep_idx == IDXW'(SETS-1)) state <= S_LOOK;
 	end
 
-	S_IDLE: begin
-		if (inval_all | inval_pend) begin
-			state      <= S_SWEEP;
-			sweep_idx  <= '0;
-			inval_pend <= 1'b0;
-		end
-		else if (snoop_req) begin                  // (a clashing snoop waits, and so does the request: as gnt)
-			if (~wr_sclash & ~post_v) begin       // (and after a posted write is out)
-				state      <= S_SNOOP;             // (its registers: the payload, above)
+	S_LOOK: if (~r_v) begin                    // idle
+			if (inval_all | inval_pend) begin
+				state      <= S_SWEEP;
+				sweep_idx  <= '0;
+				inval_pend <= 1'b0;
 			end
-		end
-		else if (req) begin                       // (as gnt)
-			state      <= S_LOOK;
-		end
+			else if (snoop_req) begin                  // (a clashing snoop waits, and so does the request: as gnt)
+				if (~wr_sclash & ~post_v) begin       // (and after a posted write is out)
+					state      <= S_SNOOP;             // (its registers: the payload, above)
+				end
+			end
 	end
-
-	S_LOOK: begin
+	else begin
 		if (post_take) begin
 			if (~unc) plru[r_idx] <= touch(tree, hit_sel);
-			state <= S_IDLE;
+			state <= S_LOOK;
 		end
 		else if (unc) state <= S_UNC;
-		else if (~enable) state <= S_IDLE;
+		else if (~enable) state <= S_LOOK;
 		else if (k_word & hit) begin
 			plru[r_idx] <= touch(tree, hit_sel);
-			state <= (WRITABLE & r_we & r_wt) ? S_UNC : gnt ? S_LOOK : S_IDLE;
+			state <= (WRITABLE & r_we & r_wt) ? S_UNC : S_LOOK;
 			if (gnt) begin
 				// the next request, taken behind this word hit
 			end
@@ -875,7 +878,7 @@ always_ff @(posedge clk) begin
 			state <= dirty_hit ? S_WBREAD : S_UANS;
 		end
 		else if (k_icbi) state <= S_ICBI;
-		else state <= S_IDLE;
+		else state <= S_LOOK;
 	end
 
 	S_UNC: if (mem_ack) begin
@@ -883,14 +886,14 @@ always_ff @(posedge clk) begin
 		unc_err  <= mem_err;
 		state    <= S_UANS;
 	end
-	S_UANS: state <= gnt ? S_LOOK : S_IDLE;
+	S_UANS: state <= S_LOOK;
 	S_PWAIT: if (~post_v) state <= S_LOOK;
 	S_WBREAD: if (wb_slot == 3'd4) state <= S_WB;
 
 	S_WB: if (mem_ack) begin
 		if (r_after_wb)  state <= S_FILL;
 		else if (k_zero) state <= S_RETRY;
-		else             state <= r_snoop ? S_IDLE : S_UANS;
+		else             state <= r_snoop ? S_LOOK : S_UANS;
 	end
 
 	S_FILL: if (mem_ack) begin
@@ -908,10 +911,10 @@ always_ff @(posedge clk) begin
 			r_way <= hit_sel;
 			state <= S_WBREAD;
 		end
-		else state <= S_IDLE;
+		else state <= S_LOOK;
 	end
 
-	default: state <= S_IDLE;
+	default: state <= S_LOOK;
 	endcase
 
 	// a lookup that wants the memory port while a posted write is out
@@ -927,6 +930,7 @@ always_ff @(posedge clk) begin
 	if (post_drv & mem_ack) post_v <= 1'b0;
 
 	if (reset) begin
+		r_v        <= 1'b0;
 		state      <= S_SWEEP;
 		sweep_idx  <= '0;
 		inval_pend <= 1'b0;

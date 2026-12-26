@@ -41,6 +41,10 @@ module DSPPC603_seq
 	input  logic        xer_zero,     // ... it is zero
 	input  logic        take,         // the operation shown is accepted this cycle
 
+	input  logic        load,         // an instruction is delivered to ID at this edge
+	input  logic [4:0]  load_rs,      // ... its rS/rD and NB fields
+	input  logic [4:0]  load_nb,
+
 	output DSPPC603_pkg::dec_t uop,
 	output logic        first,        // first operation of the instruction
 	output logic        last,         // last operation of the instruction
@@ -204,14 +208,26 @@ always_comb begin
 	uop.rc = (step != 6'd0) ? {1'b0, str_r} : dec.rc;
 end
 
+// whether the step is a multiple's or an immediate string's last, a step ahead
+logic last_multi, last_stri;
+always_ff @(posedge clk)
+	if (load) begin
+		last_multi <= (load_rs == 5'd31);
+		last_stri  <= (load_nb != 5'd0) & (load_nb <= 5'd4);
+	end
+	else if (take) begin
+		last_multi <= ((rs + step[4:0]) == 5'd30);
+		last_stri  <= (left_b <= 8'd8);
+	end
+
 // last from seqk: ID's handshake waits for the opcode bits, the step and
 // the register fields, not for the decoder
 always_comb begin
 	case (seqk)
 	SEQ_UPDATE:          last = ldux_rb ? (step >= 6'd2) : (upd_store | upd_load | (step != 6'd0));
 	SEQ_STWCX:           last = (step != 6'd0);
-	SEQ_MULTI:           last = ((rs + step[4:0]) == 5'd31);
-	SEQ_STRI:            last = (left_b <= 8'd4);
+	SEQ_MULTI:           last = last_multi;
+	SEQ_STRI:            last = last_stri;
 	SEQ_STRX:            last = xer_zero | ((step != 6'd0) & (left_b <= 8'd4));
 	default:             last = 1'b1;
 	endcase
@@ -233,12 +249,12 @@ assign frc_rd_s  = ~zero_s & dec.frc_rd;
 
 // synthesis translate_off
 always_ff @(posedge clk) begin
-	if (~reset & valid & ((seqk != dec.seq) | (last != last_d)))
+	if (~reset & valid & dec.valid & ((seqk != dec.seq) | (last != last_d)))
 		$fatal(1, "DSPPC603_seq: seqk %0d / last %0d differ from the decoder's %0d / %0d", seqk, last, dec.seq, last_d);
-	if (~reset & valid & ({ra_rd_s, rb_rd_s, rc_rd_s, b_imm_s, fra_rd_s, frb_rd_s, frc_rd_s} !=
+	if (~reset & valid & dec.valid & ({ra_rd_s, rb_rd_s, rc_rd_s, b_imm_s, fra_rd_s, frb_rd_s, frc_rd_s} !=
 	                      {uop.ra_rd, uop.rb_rd, uop.rc_rd, uop.b_imm, uop.fra_rd, uop.frb_rd, uop.frc_rd}))
 		$fatal(1, "DSPPC603_seq: the read flags beside the arms differ from uop's");
-	if (~reset & valid & ((nop_s != ((uop.unit == UNIT_SYS) & (uop.sys == SYS_NOP) & (dec.seq == SEQ_STRX))) |
+	if (~reset & valid & dec.valid & ((nop_s != ((uop.unit == UNIT_SYS) & (uop.sys == SYS_NOP) & (dec.seq == SEQ_STRX))) |
 	                      (cr_op_s != (uop.sys == SYS_STWCX_CR))))
 		$fatal(1, "DSPPC603_seq: nop_s or cr_op_s differs from uop");
 end

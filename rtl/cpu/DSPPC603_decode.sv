@@ -79,6 +79,7 @@ always_comb begin
 	dec.ra     = a_is_rs ? f_d : f_a;        // read only when ra_rd says so, below
 	dec.rb     = (opcd == 6'd20) ? f_a : f_b;
 	dec.rc     = f_d;
+	dec.rd     = a_is_rs ? f_a : f_d;        // written only when rd_wr says so: rA by what reads rS as A
 
 	case (opcd)
 
@@ -96,13 +97,13 @@ always_comb begin
 	6'd7: begin // mulli
 		dec.valid = 1; dec.unit = UNIT_MUL;
 		dec.ra_rd = 1; dec.b_imm = 1; dec.imm = simm;
-		dec.rd = f_d; dec.rd_wr = 1;
+		dec.rd_wr = 1;
 		dec.ic.is_signed = 1;
 	end
 	6'd8: begin // subfic
 		dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ADD;
 		dec.ra_rd = 1; dec.b_imm = 1; dec.imm = simm;
-		dec.rd = f_d; dec.rd_wr = 1;
+		dec.rd_wr = 1;
 		dec.ic.inv_a = 1; dec.ic.cin = CIN_ONE; dec.ca_wr = 1;
 	end
 	6'd10, 6'd11: begin // cmpli, cmpi: the adder forms b - a, its flags are the compare
@@ -116,7 +117,7 @@ always_comb begin
 	6'd12, 6'd13: begin // addic, addic.
 		dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ADD;
 		dec.ra_rd = 1; dec.b_imm = 1; dec.imm = simm;
-		dec.rd = f_d; dec.rd_wr = 1;
+		dec.rd_wr = 1;
 		dec.ca_wr = 1;
 		dec.cr_wr = opcd[0];
 	end
@@ -124,7 +125,7 @@ always_comb begin
 		dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ADD;
 		dec.ra_rd = a_nz; dec.b_imm = 1;
 		dec.imm = opcd[0] ? shimm : simm;
-		dec.rd = f_d; dec.rd_wr = 1;
+		dec.rd_wr = 1;
 	end
 
 	// ---- branches ----------------------------------------------------------
@@ -181,7 +182,7 @@ always_comb begin
 		dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ROT;
 		dec.ic.rot_op = ROT_RLWIMI;
 		dec.ra_rd = 1; dec.rb_rd = 1;
-		dec.rd = f_a; dec.rd_wr = 1;
+		dec.rd_wr = 1;
 		dec.cr_wr = f_rc;
 	end
 	6'd21, 6'd23: begin // rlwinm, rlwnm
@@ -189,7 +190,7 @@ always_comb begin
 		dec.ic.rot_op = ROT_RLWINM;
 		dec.ra_rd = 1;
 		dec.rb_rd = opcd[1]; dec.ic.sh_reg = opcd[1];
-		dec.rd = f_a; dec.rd_wr = 1;
+		dec.rd_wr = 1;
 		dec.cr_wr = f_rc;
 	end
 
@@ -199,7 +200,7 @@ always_comb begin
 		dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_LOGIC;
 		dec.ra_rd = 1; dec.b_imm = 1;
 		dec.imm = opcd[0] ? shimm : uimm;
-		dec.rd = f_a; dec.rd_wr = 1;
+		dec.rd_wr = 1;
 		case (opcd[2:1])
 			2'b00:   dec.ic.log_op = LOG_OR;
 			2'b01:   dec.ic.log_op = LOG_XOR;
@@ -220,21 +221,21 @@ always_comb begin
 		10'd26: begin // cntlzw
 			dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_CNTLZ;
 			dec.ra_rd = 1;
-			dec.rd = f_a; dec.rd_wr = 1;
+			dec.rd_wr = 1;
 			dec.cr_wr = f_rc;
 		end
 		10'd922, 10'd954: begin // extsh, extsb
 			dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_EXTS;
 			dec.ic.ext_byte = xo10[5];
 			dec.ra_rd = 1;
-			dec.rd = f_a; dec.rd_wr = 1;
+			dec.rd_wr = 1;
 			dec.cr_wr = f_rc;
 		end
 		10'd28, 10'd60, 10'd124, 10'd284, 10'd316, 10'd412, 10'd444, 10'd476: begin
 			// and, andc, nor, eqv, xor, orc, or, nand
 			dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_LOGIC;
 			dec.ra_rd = 1; dec.rb_rd = 1;
-			dec.rd = f_a; dec.rd_wr = 1;
+			dec.rd_wr = 1;
 			dec.cr_wr = f_rc;
 			case (xo10)
 				10'd28:  begin dec.ic.log_op = LOG_AND; end
@@ -253,7 +254,7 @@ always_comb begin
 			                (xo10 == 10'd536) ? ROT_SRW : ROT_SRAW;
 			dec.ic.sh_reg = 1;
 			dec.ra_rd = 1; dec.rb_rd = 1;
-			dec.rd = f_a; dec.rd_wr = 1;
+			dec.rd_wr = 1;
 			dec.ca_wr = (xo10 == 10'd792);
 			dec.cr_wr = f_rc;
 		end
@@ -261,7 +262,7 @@ always_comb begin
 			dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ROT;
 			dec.ic.rot_op = ROT_SRAW;
 			dec.ra_rd = 1;
-			dec.rd = f_a; dec.rd_wr = 1;
+			dec.rd_wr = 1;
 			dec.ca_wr = 1;
 			dec.cr_wr = f_rc;
 		end
@@ -272,7 +273,7 @@ always_comb begin
 			// lwzx lwzux lbzx lbzux lhzx lhzux lhax lhaux lwbrx lhbrx
 			dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ADD;
 			dec.ra_rd = a_nz; dec.rb_rd = 1;
-			dec.rd = f_d; dec.rd_wr = 1;
+			dec.rd_wr = 1;
 			dec.mem_rd = 1;
 			case (xo10)
 				10'd23:  begin end
@@ -307,7 +308,7 @@ always_comb begin
 		10'd20: begin // lwarx
 			dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ADD;
 			dec.ra_rd = a_nz; dec.rb_rd = 1;
-			dec.rd = f_d; dec.rd_wr = 1;
+			dec.rd_wr = 1;
 			dec.mem_rd = 1; dec.resv = RESV_SET;
 		end
 		10'd150: begin // stwcx.: the store, then CR0. Without Rc the 604 calls it illegal (measured)
@@ -336,14 +337,14 @@ always_comb begin
 			dec.ra_rd = a_nz; dec.b_imm = 1;
 			dec.mem_ljust = 1; dec.seq = SEQ_STRI;
 			if (xo10[7]) begin dec.rc_rd = 1; dec.mem_wr = 1; end
-			else         begin dec.rd = f_d; dec.rd_wr = 1; dec.mem_rd = 1; end
+			else         begin dec.rd_wr = 1; dec.mem_rd = 1; end
 		end
 		10'd533, 10'd661: begin // lswx, stswx: bytes at (rA|0) + rB, count in XER
 			dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ADD;
 			dec.ra_rd = a_nz; dec.rb_rd = 1;
 			dec.mem_ljust = 1; dec.seq = SEQ_STRX;
 			if (xo10[7]) begin dec.rc_rd = 1; dec.mem_wr = 1; end
-			else         begin dec.rd = f_d; dec.rd_wr = 1; dec.mem_rd = 1; end
+			else         begin dec.rd_wr = 1; dec.mem_rd = 1; end
 		end
 
 		10'd535, 10'd567, 10'd599, 10'd631: begin // lfsx lfsux lfdx lfdux
@@ -371,7 +372,7 @@ always_comb begin
 		// ---- moves to and from CR and SPRs ---------------------------------
 		10'd19: begin // mfcr
 			dec.valid = 1; dec.unit = UNIT_SYS; dec.sys = SYS_MFCR;
-			dec.rd = f_d; dec.rd_wr = 1;
+			dec.rd_wr = 1;
 		end
 		10'd144: begin // mtcrf
 			dec.valid = 1; dec.unit = UNIT_SYS; dec.sys = SYS_MTCRF;
@@ -383,7 +384,7 @@ always_comb begin
 		10'd339: begin // mfspr: the execute stage knows which SPRs exist (an SPR that does not is illegal in either mode)
 			dec.valid = 1; dec.unit = UNIT_SYS; dec.sys = SYS_MFSPR;
 			dec.priv = dec.spr[4];
-			dec.rd = f_d; dec.rd_wr = 1;
+			dec.rd_wr = 1;
 		end
 		10'd467: begin // mtspr
 			dec.valid = 1; dec.unit = UNIT_SYS; dec.sys = SYS_MTSPR;
@@ -394,7 +395,7 @@ always_comb begin
 			dec.unit = UNIT_SYS; dec.sys = SYS_MFSPR;
 			dec.valid = (dec.spr == 10'd268) | (dec.spr == 10'd269);
 			dec.spr = dec.spr[0] ? 10'd285 : 10'd284;
-			dec.rd = f_d; dec.rd_wr = 1;
+			dec.rd_wr = 1;
 		end
 		10'd4: begin // tw: as twi
 			dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_CMP; dec.trap = 1;
@@ -403,7 +404,7 @@ always_comb begin
 		end
 		10'd83: begin // mfmsr
 			dec.valid = 1; dec.unit = UNIT_SYS; dec.sys = SYS_MFMSR; dec.priv = 1;
-			dec.rd = f_d; dec.rd_wr = 1;
+			dec.rd_wr = 1;
 		end
 		10'd146: begin // mtmsr
 			dec.valid = 1; dec.unit = UNIT_SYS; dec.sys = SYS_MTMSR; dec.priv = 1;
@@ -412,7 +413,7 @@ always_comb begin
 		10'd595, 10'd659: begin // mfsr, mfsrin
 			dec.valid = 1; dec.unit = UNIT_SYS; dec.sys = SYS_MFSR; dec.priv = 1;
 			dec.rb_rd = xo10[7];   // mfsrin takes the number from rB
-			dec.rd = f_d; dec.rd_wr = 1;
+			dec.rd_wr = 1;
 		end
 		10'd210, 10'd242: begin // mtsr, mtsrin
 			dec.valid = 1; dec.unit = UNIT_SYS; dec.sys = SYS_MTSR; dec.priv = 1;
@@ -452,7 +453,7 @@ always_comb begin
 				// subfze, addze, subfme, addme, add
 				dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ADD;
 				dec.ra_rd = 1; dec.rb_rd = 1;
-				dec.rd = f_d; dec.rd_wr = 1;
+				dec.rd_wr = 1;
 				dec.ic.oe = f_oe; dec.ov_wr = f_oe;
 				dec.cr_wr = f_rc;
 				case (xo9)
@@ -487,14 +488,14 @@ always_comb begin
 			9'd11, 9'd75: begin // mulhwu, mulhw
 				dec.valid = 1; dec.unit = UNIT_MUL;
 				dec.ra_rd = 1; dec.rb_rd = 1;
-				dec.rd = f_d; dec.rd_wr = 1;
+				dec.rd_wr = 1;
 				dec.ic.is_signed = xo9[6]; dec.ic.mul_high = 1;
 				dec.cr_wr = f_rc;
 			end
 			9'd235: begin // mullw
 				dec.valid = 1; dec.unit = UNIT_MUL;
 				dec.ra_rd = 1; dec.rb_rd = 1;
-				dec.rd = f_d; dec.rd_wr = 1;
+				dec.rd_wr = 1;
 				dec.ic.is_signed = 1;
 				dec.ic.oe = f_oe; dec.ov_wr = f_oe;
 				dec.cr_wr = f_rc;
@@ -502,7 +503,7 @@ always_comb begin
 			9'd459, 9'd491: begin // divwu, divw
 				dec.valid = 1; dec.unit = UNIT_DIV;
 				dec.ra_rd = 1; dec.rb_rd = 1;
-				dec.rd = f_d; dec.rd_wr = 1;
+				dec.rd_wr = 1;
 				dec.ic.is_signed = xo9[5];
 				dec.ic.oe = f_oe; dec.ov_wr = f_oe;
 				dec.cr_wr = f_rc;
@@ -518,7 +519,7 @@ always_comb begin
 		// lwz lwzu lbz lbzu lhz lhzu lha lhau
 		dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ADD;
 		dec.ra_rd = a_nz; dec.b_imm = 1; dec.imm = simm;
-		dec.rd = f_d; dec.rd_wr = 1;
+		dec.rd_wr = 1;
 		dec.mem_rd = 1;
 		dec.mem_n  = opcd[3] ? 4'd2 : opcd[1] ? 4'd1 : 4'd4;
 		dec.mem_sext = opcd[3] & opcd[1];
@@ -536,7 +537,7 @@ always_comb begin
 	6'd46: begin // lmw
 		dec.valid = 1; dec.unit = UNIT_ALU; dec.ic.alu_op = ALU_ADD;
 		dec.ra_rd = a_nz; dec.b_imm = 1; dec.imm = simm;
-		dec.rd = f_d; dec.rd_wr = 1;
+		dec.rd_wr = 1;
 		dec.mem_rd = 1; dec.seq = SEQ_MULTI;
 	end
 	6'd47: begin // stmw

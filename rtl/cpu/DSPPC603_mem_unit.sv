@@ -220,7 +220,7 @@ logic [WAYS-1:0][63:0] rwin;
 always_comb
 	for (int w = 0; w < WAYS; w++)
 		rwin[w] = (state == S_RSP1) ? {word0_q, dbus_way_data[w]} :
-		          {dbus_way_data[w], dbus_rwide_hit ? dbus_way_next[w] : 32'd0};
+		          {dbus_way_data[w], dbus_way_next[w]};     // (the next word, wanted or not)
 // Decode byte placement when the descriptor is accepted. The returning
 // word then traverses one byte selection, without offset shifting followed
 // by size masking, reversal and justification muxes on the load-data path.

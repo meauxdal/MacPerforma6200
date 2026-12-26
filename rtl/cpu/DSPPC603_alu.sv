@@ -235,7 +235,13 @@ assign ca_imm = a[31] & (|(a & ~(32'hFFFFFFFF << ctl.sh)));
 assign log_o  = log_res;
 assign rot_o  = rot_res;
 assign rot_raw_o  = rot;
-assign rot_mask_o = mask;
+// (the mask of a shift by a register, from the register alone: the pipeline has
+// the others' registered)
+logic [31:0] rot_mask_b;
+always_comb
+	for (int i = 0; i < 32; i++)
+		rot_mask_b[i] = rot_right ? (b[5:0] <= 6'(31 - i)) : (b[5:0] <= 6'(i));
+assign rot_mask_o = rot_mask_b;
 assign rot_fill_o = rot_fill;
 assign clz_o  = {26'd0, clz32(a)};
 assign exts_o = ctl.ext_byte ? {{24{a[7]}}, a[7:0]} : {{16{a[15]}}, a[15:0]};

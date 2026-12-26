@@ -523,6 +523,8 @@ typedef enum logic [2:0] {
 
 wstate_t     w_state;
 logic        w_out;          // a bus request of the walker is outstanding
+logic        w_rv;           // ... was answered in the last cycle, with w_rd
+logic [31:0] w_rd;
 logic        w_side_q;       // 0 data, 1 instruction
 logic [31:0] w_ea;
 logic [23:0] w_vsid;
@@ -599,20 +601,23 @@ always_ff @(posedge clk) begin
 	if (tlbie) w_tlbie_seen <= 1'b1;
 
 	if (w_bus & w_dreq & dbus_gnt) w_out <= 1'b1;
-	if (w_out & dbus_rvalid) begin
-		w_out <= 1'b0;
+	// (what it read is looked at a cycle later, from a register: 75 MHz)
+	w_rv <= w_out & dbus_rvalid & ~reset;
+	w_rd <= dbus_rdata;
+	if (w_out & dbus_rvalid) w_out <= 1'b0;
+	if (w_rv) begin
 		case (w_state)
 			W_RD0: begin
-				if (dbus_rdata == w_match) w_state <= W_RD1;
+				if (w_rd == w_match) w_state <= W_RD1;
 				else if (w_moved)          begin w_abort <= 1'b1; w_state <= W_END; end
 				else if (w_i != 3'd7)      w_i <= w_i + 3'd1;
 				else if (~w_h)             begin w_h <= 1'b1; w_i <= 3'd0; end
 				else                       w_state <= W_END;
 			end
 			W_RD1: begin
-				w_w1    <= dbus_rdata;
+				w_w1    <= w_rd;
 				w_found <= 1'b1;
-				if (prot_fault(w_key, dbus_rdata[1:0], w_store)) begin
+				if (prot_fault(w_key, w_rd[1:0], w_store)) begin
 					w_pfault <= 1'b1;
 					w_state  <= W_END;
 				end
@@ -620,10 +625,10 @@ always_ff @(posedge clk) begin
 				else begin
 					// C only for a store that will be made: not dcbz on a
 					// write-through or cache-inhibited page (W = bit 6, I = bit 5)
-					w_cstore <= w_store & ~(w_line & (dbus_rdata[6] | dbus_rdata[5]));
-					w_need_r <= ~dbus_rdata[8];
-					w_need_c <= w_store & ~dbus_rdata[7] & ~(w_line & (dbus_rdata[6] | dbus_rdata[5]));
-					w_state  <= (~dbus_rdata[8] | (w_store & ~dbus_rdata[7] & ~(w_line & (dbus_rdata[6] | dbus_rdata[5]))))
+					w_cstore <= w_store & ~(w_line & (w_rd[6] | w_rd[5]));
+					w_need_r <= ~w_rd[8];
+					w_need_c <= w_store & ~w_rd[7] & ~(w_line & (w_rd[6] | w_rd[5]));
+					w_state  <= (~w_rd[8] | (w_store & ~w_rd[7] & ~(w_line & (w_rd[6] | w_rd[5]))))
 					            ? W_WR : W_END;
 				end
 			end
@@ -651,7 +656,7 @@ assign w_entry = {w_vsid, w_ea[27 -: TAGW], w_w1[31:12], w_w1[7] | w_cstore, w_w
 assign w_bus = w_want & ~d_outstanding;
 
 always_comb begin
-	w_dreq   = w_want & ~w_out;
+	w_dreq   = w_want & ~w_out & ~w_rv;
 	w_dwe    = (w_state == W_WR);
 	w_daddr  = (w_state == W_RD0) ? w_pte : (w_pte + 32'd4);
 	w_dbe    = (w_state == W_WR) ? {2'b00, w_need_r, w_need_c} : 4'b1111;

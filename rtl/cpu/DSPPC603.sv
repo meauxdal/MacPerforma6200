@@ -350,6 +350,7 @@ typedef struct packed {
 	logic fsys;             // writes FPSCR without the FPU
 	logic sync;
 	logic simple;           // an FP move or select
+	logic shreg;            // a shift by a register (not rlwnm): its mask is made in EX
 	logic elig;             // may leave into the completion queue, MSR and x_pre permitting
 	logic bad;              // drops the instruction whatever it does: a failed fetch, illegal, privileged, FP off
 	logic tmiss;            // the fetch did not go to a bc's or b's target
@@ -1173,19 +1174,19 @@ logic id_wait_xer;
 // registered decode (75 MHz: the decoder was in front of the sequencer,
 // the forwarding selects and EX's registers). A fetch that faulted decodes
 // as nothing.
-// (its fields cleared behind the register, not in front of it)
 dec_t id_dec_q;
 always_ff @(posedge clk)
 	if (fetch_deliver) begin
 		id_dec_q       <= fetch_dec;
 		id_dec_q.valid <= fetch_dec.valid & ~fetch_word.isi;
 	end
-assign id_dec = id_dec_q.valid ? id_dec_q : '0;
+// (an invalid one's fields are what they may: EX drops it, exq.bad)
+assign id_dec = id_dec_q;
 /* synthesis translate_off */
 dec_t id_dec_c;
 DSPPC603_decode decode (.insn (id_insn), .dec (id_dec_c));
 always_ff @(posedge clk)
-	if (~reset & id_valid & ~id_isi & (id_dec != id_dec_c))
+	if (~reset & id_valid & ~id_isi & ((id_dec.valid != id_dec_c.valid) | (id_dec.valid & (id_dec != id_dec_c))))
 		$fatal(1, "ID's registered decode differs from its instruction's");
 /* synthesis translate_on */
 DSPPC603_decode #(.CLEAR (1'b0)) fetch_decode (.insn(fetch_word.insn), .dec(fetch_dec));
@@ -1268,6 +1269,9 @@ DSPPC603_seq seq
 	.xer_count (xer_count_q),
 	.xer_zero  (xer_count_zero_q),
 	.take      (id_take),
+	.load      (fetch_deliver),
+	.load_rs   (id_insn_d[25:21]),
+	.load_nb   (id_insn_d[15:11]),
 	.uop       (id_uop),
 	.first     (id_first),
 	.last      (id_last),
@@ -1810,6 +1814,7 @@ function automatic exq_t exq_of(input dec_t d);   // (d: ID's operation; the res
 	exq_of.use_b  = d.rb_rd & ~d.b_imm;
 	exq_of.slow   = d.trap | (d.str_bytes != 7'd0) | srin_of(d);
 	exq_of.fsys   = d.fpscr_wr & (d.unit != UNIT_FPU);
+	exq_of.shreg  = d.ic.sh_reg & (d.ic.rot_op != ROT_RLWINM);
 	exq_of.sync   = (id_insn[31:26] == 6'd31) & (id_insn[10:1] == 10'd598);
 	exq_of.simple = (d.unit == UNIT_FPU) & fp_simple_of(d.fc.op);
 	exq_of.elig   = (d.unit == UNIT_FPU) & ~fp_simple_of(d.fc.op) & d.frd_wr & ~id_seq_miss & ~id_fold & ~id_cf &
@@ -2164,12 +2169,13 @@ always_ff @(posedge clk) begin
 end
 /* synthesis translate_on */
 
-// mtfsf, mtfsfi, mtfsb0/1 and mcrfs with FP traps on: a second cycle in
-// EX, their FEX for the trap from a register (the operand's forwarding
-// and the FPSCR arithmetic off the redirect's path). With traps off (Mac
-// OS's normal state) they take one cycle, as before.
-logic fsys_held, fsys_fex_q;
-wire  fsys_chk = ex_valid & exq.fsys & fp_trap_on;
+// mtfsf, mtfsfi, mtfsb0/1 and mcrfs: a second cycle in EX (a 603 takes three),
+// so that the operand's forwarding and the FPSCR arithmetic end at a register
+// and not at CR, FPSCR or, with FP traps on, the redirect
+logic fsys_held;
+logic [31:0] fsys_fpscr_q;               // the FPSCR they make, a cycle before they commit it
+logic [3:0]  fsys_cr_q;                  // ... and mcrfs's field
+wire  fsys_chk = ex_valid & exq.fsys;
 // tw and twi, and a string instruction's first operation, likewise take a
 // second cycle: their exception (the trap's compare; the string's crossing,
 // from the adder's high bits) is then decided from a register, so that
@@ -2672,13 +2678,16 @@ wire        ex_zero = (ex_dec.cop == CK_ZERO);
 // of their states. An access whose address operand is still forwarded waits
 // (ea_fwd: one cycle after WB's forward, two after MEM's; the held operands
 // capture the forwarded values); checked against the unit's sum below.
-wire [31:0] ea_sum  = ex_a + ex_b;
+// WB's result alone is forwarded: a load's data, to the address it makes.)
+wire [31:0] ea_a    = (fa_wb & ~ea_held) ? wb_result[31:0] : ex_a;
+wire [31:0] ea_b    = (fb_wb & ~ea_held) ? wb_result[31:0] : ex_b;
+wire [31:0] ea_sum  = ea_a + ea_b;
 // (a value forwarded from MEM is captured in the waiting cycle as WB's is,
 // so either costs one cycle: ea_held)
 logic       ea_held;
 // (from the registered selects alone, whether or not what they name came:
 // if it left MEM it is in WB, and if it did not leave it is still in MEM)
-wire        ea_wait = (ex_dec.mem_rd | ex_dec.mem_wr) & (fq_a_mem_r | fq_a_upd_r | fq_a_wb | fq_b_mem_r | fq_b_upd_r | fq_b_wb);
+wire        ea_wait = (ex_dec.mem_rd | ex_dec.mem_wr) & (fq_a_mem_r | fq_a_upd_r | fq_b_mem_r | fq_b_upd_r);
 wire        ea_fwd  = ea_wait & ~ea_held;
 wire [31:0] ex_ea   = ex_zero ? {ea_sum[31:5], 5'b00000} : ea_sum;
 /* synthesis translate_off */
@@ -2716,7 +2725,7 @@ assign ex_abort = x_pre | x_sc | x_trap | x_align | x_ecx;   // the instruction 
 // completes, then traps
 // (an FP operation's FEX from the FPU's registered answer: with traps
 // enabled it answers from S_DONE, so the rounding is never in this path)
-wire x_fpen   = ~ex_abort & ex_dec.fpscr_wr & (is_fpu ? fpu_fex_q : fsys_fex_q) & fp_trap_on;
+wire x_fpen   = ~ex_abort & ex_dec.fpscr_wr & (is_fpu ? fpu_fex_q : fsys_fpscr_q[30]) & fp_trap_on;
 assign ex_exc = ex_abort | x_fpen;
 
 localparam logic [31:0] SRR1_TEA = 32'h00040000;   // SRR1[13]: a transfer error ended the access
@@ -2854,12 +2863,12 @@ always_comb begin
 				if (ex_dec.cr_wr) cr_next = cr_insert(cr, 3'd1, fpscr[31:28]);
 			end
 			SYS_MTFSF, SYS_MTFSFI, SYS_MTFSB0, SYS_MTFSB1: begin
-				fpscr_next = fsys_fpscr;
-				if (ex_dec.cr_wr) cr_next = cr_insert(cr, 3'd1, fsys_fpscr[31:28]);
+				fpscr_next = fsys_fpscr_q;
+				if (ex_dec.cr_wr) cr_next = cr_insert(cr, 3'd1, fsys_fpscr_q[31:28]);
 			end
 			SYS_MCRFS: begin
-				fpscr_next = fsys_fpscr;
-				cr_next    = cr_insert(cr, ex_dec.cr_fld, fsys_cr);
+				fpscr_next = fsys_fpscr_q;
+				cr_next    = cr_insert(cr, ex_dec.cr_fld, fsys_cr_q);
 			end
 			SYS_STWCX_CR: cr_next = cr_insert(cr, 3'd0, {2'b00, stwcx_ok, xer[31]});
 			default: ;
@@ -2938,7 +2947,7 @@ wire [31:0] int_flat = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) |
                        ({32{ex_rs[9]}} & int_clz) | ({32{ex_rs[10]}} & int_exts) |
                        ({32{ex_rs[11]}} & int_mul_lo) | ({32{ex_rs[12]}} & int_mul_hi) | ({32{ex_rs[13]}} & int_div_q);
 // (the rotator, the slowest, meets the rest in the last level)
-(* keep = "true" *) wire [31:0] ex_rot_sel = (ex_dec.ic.sh_reg ? int_rot_mask : ex_mask_i_q) & {32{ex_rs[8]}};
+(* keep = "true" *) wire [31:0] ex_rot_sel = (exq.shreg ? int_rot_mask : ex_mask_i_q) & {32{ex_rs[8]}};
 (* keep = "true" *) wire [31:0] ex_res_rest = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) | ({32{ex_rs[8]}} & int_rot_fill) |
                        ({32{ex_rs[9]}} & int_clz) | ({32{ex_rs[10]}} & int_exts) |
                        ({32{ex_rs[11]}} & int_mul_lo) | ({32{ex_rs[12]}} & int_mul_hi) | ({32{ex_rs[13]}} & int_div_q) |
@@ -3138,9 +3147,10 @@ wire sys_write_commit = ex_valid & sys_reg_write & ~ex_stall & mem_room &
                         ex_order_ready & ~mem_fault & ~ex_abort;
 
 always_ff @(posedge clk) begin
-	fsys_fex_q <= fpscr_next[30];
+	fsys_fpscr_q <= fsys_fpscr;
+	fsys_cr_q    <= fsys_cr;
 	if (ex_leave | id_to_ex | reset) fsys_held <= 1'b0;
-	else if (fsys_chk & ~ex_stall_ops) fsys_held <= 1'b1;
+	else if (fsys_chk & ~ex_stall_ops & ex_order_ready) fsys_held <= 1'b1;   // (no queued operation left to change FPSCR)
 	trap_hit_q  <= trap_hit;
 	srin_idx_q  <= op_b[31:28];
 	if (ex_leave | id_to_ex | reset) slow_held <= 1'b0;
@@ -3503,8 +3513,8 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.d_addr      (mu_addr),
 	// (a memory access's adder is always op_a + op_b: only compares, traps
 	// and subtractions invert A or take a carry in, and none accesses memory)
-	.d_sum_a     (ex_a),
-	.d_sum_b     (ex_b),
+	.d_sum_a     (ea_a),
+	.d_sum_b     (ea_b),
 	.d_sum_ci    (1'b0),
 	.d_sum_direct (mu_direct),
 	.d_addr_held (mu_addr_held),

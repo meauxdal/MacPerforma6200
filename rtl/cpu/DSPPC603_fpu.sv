@@ -472,7 +472,15 @@ logic  v_m, v_a, v_n, v_r, fin_v;
 logic [1:0] lzc_q;
 logic  shf_q;
 logic  fin_own;
-wire   hold  = (|lzc_q) | shf_q | (fin_v & fin_own);
+logic  flush_q;            // the flush, a cycle late
+// (the requester's own answer may wait for it, but then nothing is behind it:
+// the requester asks for nothing more meanwhile)
+wire   hold  = (|lzc_q) | shf_q;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ~flush_q & fin_v & fin_own & (v_m | v_a | v_n | v_r | (fstate != F_IDLE)))
+		$fatal(1, "an FP operation is behind the requester's own");
+/* synthesis translate_on */
 wire   empty = ~(v_m | v_a | v_n | v_r | fin_v);
 logic  f_div, f_rsq;
 
@@ -751,24 +759,36 @@ wire signed [13:0] top0    = e_win_n + 14'sd161 - $signed({6'd0, lz_q});
 wire signed [13:0] top1    = top0 - 14'sd1;
 wire               tiny0   = (top0 < emin);
 wire               tiny1   = (top1 < emin);
-wire signed [13:0] under0  = emin - top0;
-wire signed [13:0] under1  = under0 + 14'sd1;
-wire signed [13:0] ipos0   = 14'sd63 - top0;
-wire signed [13:0] ipos1   = ipos0 + 14'sd1;
+// (each a sum of its own, from the registers)
+wire signed [13:0] lz_e    = $signed({6'd0, lz_q}) - e_win_n;                       // top0 = 161 - lz_e
+wire signed [13:0] k_under = n_c.sgl ? -14'sd287 : -14'sd1183;                      // emin - 161
+wire signed [13:0] under0  = $signed({6'd0, lz_q}) - e_win_n + k_under;
+wire signed [13:0] under1  = $signed({6'd0, lz_q}) - e_win_n + (k_under + 14'sd1);
+wire signed [13:0] ipos0   = $signed({6'd0, lz_q}) - e_win_n - 14'sd98;             // 63 - top0
+wire signed [13:0] ipos1   = $signed({6'd0, lz_q}) - e_win_n - 14'sd97;
+wire signed [13:0] k_drop  = n_c.sgl ? -14'sd247 : -14'sd1172;                      // ... + 40, + 11
+wire signed [13:0] drop0   = $signed({6'd0, lz_q}) - e_win_n + k_drop;
+wire signed [13:0] drop1   = $signed({6'd0, lz_q}) - e_win_n + (k_drop + 14'sd1);
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & v_n & ((under0 != emin - top0) | (ipos0 != 14'sd63 - top0) | (lz_e != 14'sd161 - top0)))
+		$fatal(1, "the places to drop differ from the exponent's");
+/* synthesis translate_on */
 wire signed [13:0] top     = n_fix ? top1 : top0;
 wire               tiny    = n_fix ? tiny1 : tiny0;
 // ... and so the places to drop: an integer's units place goes to bit 0, a
 // denormal is rounded at its format's smallest place (so many below: under)
-function automatic logic [6:0] l_of(input fctl_t cc, input logic t, input logic signed [13:0] un, input logic signed [13:0] ip);
+function automatic logic [6:0] l_of(input fctl_t cc, input logic t, input logic signed [13:0] un, input logic signed [13:0] ip,
+                                 input logic [6:0] dr);
 	if (cc.int_)                 l_of = ip[13] ? 7'd0 : (ip > 14'sd65) ? 7'd65 : ip[6:0];
 	else if (t & ~cc.en[B_UE]) begin
-		if (cc.sgl)              l_of = (un > 14'sd25) ? 7'd65 : (7'd40 + un[6:0]);
-		else                    l_of = (un > 14'sd54) ? 7'd65 : (7'd11 + un[6:0]);
+		if (cc.sgl)              l_of = (un > 14'sd25) ? 7'd65 : dr;
+		else                    l_of = (un > 14'sd54) ? 7'd65 : dr;
 	end
 	else                        l_of = cc.sgl ? 7'd40 : 7'd11;
 endfunction
-wire [6:0] l_of0   = l_of(n_c, tiny0, under0, ipos0);
-wire [6:0] l_of1   = l_of(n_c, tiny1, under1, ipos1);
+wire [6:0] l_of0   = l_of(n_c, tiny0, under0, ipos0, drop0[6:0]);
+wire [6:0] l_of1   = l_of(n_c, tiny1, under1, ipos1, drop1[6:0]);
 wire [4:0] tc_of0  = (under0 > 14'sd24) ? 5'd24 : under0[4:0];
 wire [4:0] tc_of1  = (under1 > 14'sd24) ? 5'd24 : under1[4:0];
 wire signed [13:0] top_up0 = top0 + (n_c.sgl ? 14'sd192 : 14'sd1536);
@@ -1000,7 +1020,6 @@ wire sb_eff   = b_s ^ op_sub;                                             // sig
 wire s_prod   = a_s ^ c_s;
 
 logic sp_check;   // the front's operation has not been looked at for a special result
-logic flush_q;    // the flush, a cycle late
 wire  sp_any   = sp_check & sp_valid;
 wire  hand_sp  = sp_any & empty;                     // straight to the answer
 wire  sp_found = sp_any & ~empty;                    // in its turn
@@ -1307,9 +1326,9 @@ always_ff @(posedge clk) begin
 	if (front_ok) begin
 		// x * y + z
 		mx <= a_m;  ex <= a_e;
-		ex_p56  <= a_e + 14'sd56;
-		ex_m108 <= a_e - 14'sd108;
-		ex_m52  <= a_e - 14'sd52;
+		ex_p56  <= $signed({3'b000, a_ez ? 11'd1 : ia[62:52]}) - 14'sd1019;
+		ex_m108 <= $signed({3'b000, a_ez ? 11'd1 : ia[62:52]}) - 14'sd1183;
+		ex_m52  <= $signed({3'b000, a_ez ? 11'd1 : ia[62:52]}) - 14'sd1127;
 		my <= c_m;  ey <= c_e;
 		mz <= b_m;  ez <= b_e;
 		s_p_f  <= s_prod;
