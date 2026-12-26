@@ -9,6 +9,8 @@ module emu (
 );
 `ifdef CPU_60MHZ
 	localparam integer CLK_HZ = 60_000_000;
+`elsif CPU_66MHZ
+	localparam integer CLK_HZ = 66_666_667;
 `else
 	localparam integer CLK_HZ = 75_000_000;
 `endif

@@ -20,6 +20,8 @@ module pll_0002 (
 		.number_of_clocks(1),
 `ifdef CPU_60MHZ
 		.output_clock_frequency0("60.000000 MHz"),
+`elsif CPU_66MHZ
+		.output_clock_frequency0("66.666667 MHz"),
 `else
 		.output_clock_frequency0("75.000000 MHz"),
 `endif

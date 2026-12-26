@@ -50,8 +50,9 @@ set_global_assignment -name TIMEQUEST_REPORT_NUM_WORST_CASE_TIMING_PATHS 20
 # No ALSA sound from Linux, to save room
 set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_ALSA=1"
 
-# The CPU does not reach 75 MHz yet. This builds the whole machine at 60 MHz.
-set_global_assignment -name VERILOG_MACRO "CPU_60MHZ=1"
+# The CPU does not reach 75 MHz yet. CPU_60MHZ and CPU_66MHZ set the whole
+# machine's clock; without either it is 75 MHz.
+set_global_assignment -name VERILOG_MACRO "CPU_66MHZ=1"
 
 # sys/sys.tcl, with the scaler's DDR3 port held shut
 # through the first reset
