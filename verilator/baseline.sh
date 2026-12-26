@@ -5,8 +5,8 @@ cpu=28803d10c93b9937a6606fa1f73449a871bb0c1a
 ref=3f070249f2da8f1b951751da427fa1743f2e507d
 root="$HOME/.cache/mac6200/${cpu:0:8}"
 case ${1:-all} in
-    all|vectors|pipeline|full) stage=${1:-all} ;;
-    *) echo "Usage: bash baseline.sh [all|vectors|pipeline|full]" >&2; exit 2 ;;
+    all|vectors|pipeline|full|source) stage=${1:-all} ;;
+    *) echo "Usage: bash baseline.sh [all|vectors|pipeline|full|source]" >&2; exit 2 ;;
 esac
 mkdir -p "$root"
 cd "$root"
@@ -33,6 +33,10 @@ checkout() {
 }
 
 checkout pippin danifunker/ApplePippin_MiSTer "$cpu"
+if [[ $stage == source ]]; then
+    echo "$root/pippin/rtl/DSPPC603"
+    exit 0
+fi
 if [[ $stage != vectors ]]; then
     checkout dingus dingusdev/dingusppc "$ref"
 fi

@@ -1,8 +1,59 @@
 # Performa 6200CD firmware bring-up
 
-## Identify the local image
+Use an unmodified, user-supplied 4 MiB big-endian dump. Keep firmware and raw instruction traces out of Git. The reset bench checks the size and SHA-1 before compilation.
 
-Use an unmodified, user-supplied 4 MiB big-endian dump. Keep firmware and raw instruction traces out of Git. No image was examined during planning.
+## Reproduce the checkpoint
+
+Run on Linux or WSL with Icarus Verilog (tested with 12.0) and the
+[CPU baseline tools](cpu.md). The runner fetches the pinned donor sources
+on first use. A clean build took about 29 seconds locally.
+
+```sh
+bash verilator/reset.sh
+bash verilator/reset.sh "/path/to/6200.ROM"
+```
+
+The first command tests the bridge and executes a synthetic PPC program.
+The second adds the real ROM. Build output, synthetic events and the
+optional firmware trace are in `~/.cache/mac6200/reset/`. The firmware
+log retains initial events, device probes, overlay changes and the last
+64 events. Compare two cold resets in memory, with a ceiling of 1,024
+retirements or 100,000 cycles per reset. Unexpected stops fail.
+
+### Observed on the pinned donor
+
+* Icarus counted 48 beats including error responses, 63 stalled cycles,
+  one FIFO push and one pop. Tests cover a stalled reset, interior-word
+  line requests, alias reads, RAM boundaries and fault containment.
+* Synthetic code retired nine instructions and read back `12AB00AB` from
+  RAM and r7 after word, byte and halfword stores. Both traces matched.
+* The verified ROM branches from `FFF00100` to `FFF00108`. The first
+  four retirements match the image. With no device responses it reached
+  the model ID read after 87 retirements. With the provisional ID and
+  Capella controls it released the overlay and reached the sound version
+  probe after 132. With sound identification enabled, the store at
+  `40304728` issued a byte write of `20` to `50F01E00`. The bench stopped
+  there twice after 154 retirements, with identical traces. Posted writes
+  can reach the bridge after the issuing instruction retires.
+
+### Simulation assumptions
+
+The [bridge](../rtl/machine/capella.sv) serializes a line as eight
+big-endian words. It passes the physical address to the target, which
+masks the ROM offset. A target error or rejected decode latches a stop
+until reset. There is no CPU machine-check delivery yet. The test uses
+one time-base tick per eight CPU clocks and a synthetic wait pattern.
+
+The [device model](../verilator/diagnostics.h) runs in C++ only. It uses
+the provisional model ID below, treats upper-word control writes as
+replicated, and tests diagnostic SRAM write gates, tag masks and aliases
+independently of firmware. The ROM has yet to test these arrays.
+[MAME's IOSB decode](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/iosb.cpp)
+maps the sound and VIA1 accesses. The [PrimeTime III ASC model](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/devices/sound/asc.cpp)
+supplies version `BB` and a provisional volume of `EE`. Only these two
+audio registers are modeled. The VIA1 write is deliberately unhandled.
+
+## Identify the local image
 
 | Field | Reference value |
 |---|---|

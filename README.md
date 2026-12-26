@@ -1,19 +1,21 @@
 # Macintosh Performa 6200CD for MiSTer
 
 The goal is to boot a 75 MHz PowerPC 603 Macintosh on the DE10-Nano.
-The unmodified DSPPC603 has passed a [ROM-free Verilator baseline](docs/cpu.md)
-in an external checkout. Run `bash verilator/baseline.sh` on Linux or WSL
-to reproduce it. There is no local board RTL, Quartus project, timing result
-or bootable core yet.
+The unmodified DSPPC603 and the [Capella transaction bridge](rtl/machine/capella.sv)
+execute the first 154 instructions of the 6200 ROM in Verilator. The
+[reset test](docs/rom.md) stops at the first VIA1 write. The machine does
+not boot yet. There is no Quartus project or hardware timing result.
+
+On Linux or WSL run `bash verilator/reset.sh` for the synthetic bus and CPU
+tests. Add the path to a local 077D.26F1 ROM for the firmware checkpoint.
+The [donor CPU regression](docs/cpu.md) runs separately.
 
 ## Next milestone
 
-Test big-endian bus steering, stalls and reset aliases with synthetic
-memory, then run a bounded [6200 ROM trace](docs/rom.md) in Verilator. The first useful
-result is a repeatable reset trace ending at the first unsupported board
-access, with the requesting PC, address, size, byte enables and direction.
-That access decides which part of the [motherboard](docs/board.md) to
-implement next. Keep user-supplied ROMs and disks out of Git.
+Implement PrimeTime III byte steering and VIA1 register access. Replay
+the byte write of `0x20` at `0x50F01E00` with wait states and verify
+that it updates VIA1 register 15 once. Preserve the reset checkpoint as
+the trace advances. See the [motherboard plan](docs/board.md) for donors.
 
 ## Design decisions
 
