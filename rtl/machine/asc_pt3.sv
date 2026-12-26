@@ -2,10 +2,10 @@
 // hold 16-bit samples at 22.05 kHz. Behaviour follows MAME's ASC_PRIMETIME3
 // model, measured on a Performa 6200CD.
 //
-//   50014000-503FF  byte writes: one 8-bit offset-binary sample, channel A
-//   50014400-507FF  the same for channel B
-//   50014800-50FFF  registers
-//   50015000-50FFF  16-bit samples, two's complement, channel = address bit 10
+//   50014000-143FF  byte writes: one 8-bit offset-binary sample, channel A
+//   50014400-147FF  the same for channel B
+//   50014800-14FFF  registers
+//   50015000-15FFF  16-bit samples, two's complement: A below 15800, B above
 //
 // There is no sound input: recording returns silence at the right pace.
 // A beat is worked off one byte lane at a time and answered after the last.
@@ -126,7 +126,7 @@ module asc_pt3 #(
     end
 
     wire step = state == LANE && left_be[3];
-    wire lane_ch = byte_addr[10];
+    wire lane_ch = wide ? a[11] : a[10];
     assign push = (step && we && (wide || samples)) || state == SECOND;
     assign push_ch = {1'b0, lane_ch};
     assign push_byte = state == SECOND ? second :
@@ -134,7 +134,7 @@ module asc_pt3 #(
 
     wire reg_write = step && we && !wide && !samples;
     wire reset_fifos = reg_write && byte_addr == 12'h803 && lane_byte[7];
-    wire pop_rec = state == DONE && !we && recording && !a[10] &&
+    wire pop_rec = state == DONE && !we && recording && !lane_ch &&
                    (wide || samples) && cap[2] >= 12'd2;
 
     assign ready = state == DONE;
@@ -174,14 +174,14 @@ module asc_pt3 #(
             // A 16-bit read peeks at the oldest sample of the channel.
             PEEK: if (play == 4'd0 && !tick) state <= PEEK2;
             PEEK2: if (play == 4'd0) begin
-                rdata[31:24] <= a[10] ? ram_q1 : ram_q0;
-                rdata[15:8] <= a[10] ? ram_q1 : ram_q0;
+                rdata[31:24] <= lane_ch ? ram_q1 : ram_q0;
+                rdata[15:8] <= lane_ch ? ram_q1 : ram_q0;
                 state <= PEEK3;
             end else state <= PEEK;
             PEEK3: begin
-                rdata[23:16] <= a[10] ? ram_q1 : ram_q0;
-                rdata[7:0] <= a[10] ? ram_q1 : ram_q0;
-                if (recording && !a[10]) rdata <= 32'h80008000;
+                rdata[23:16] <= lane_ch ? ram_q1 : ram_q0;
+                rdata[7:0] <= lane_ch ? ram_q1 : ram_q0;
+                if (recording && !lane_ch) rdata <= 32'h80008000;
                 state <= DONE;
             end
             default: state <= IDLE;
@@ -190,8 +190,8 @@ module asc_pt3 #(
 
     // The playback sequence owns the RAM's read port; a peek uses it between.
     always_comb begin
-        ram_raddr = a[10] ? rd[1] : rd[0];
-        if (state == PEEK2) ram_raddr = (a[10] ? rd[1] : rd[0]) + 11'd1;
+        ram_raddr = lane_ch ? rd[1] : rd[0];
+        if (state == PEEK2) ram_raddr = (lane_ch ? rd[1] : rd[0]) + 11'd1;
         case (play)
             4'd1: ram_raddr = rd[0];
             4'd2: ram_raddr = rd[0] + 11'd1;

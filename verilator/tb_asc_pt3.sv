@@ -44,7 +44,7 @@ module tb_asc_pt3;
         // 32-bit writes in the 16-bit window: two samples of one channel
         for (int i = 0; i < 300; i++) begin
             access(1, 13'h1000, 4'hf, {16'(i*2 + 1000), 16'(i*2 + 1001)}, q);
-            access(1, 13'h1400, 4'hf, {16'(-i*2 - 1000), 16'(-i*2 - 1001)}, q);
+            access(1, 13'h1800, 4'hf, {16'(-i*2 - 1000), 16'(-i*2 - 1001)}, q);
         end
         rd8('hf2a, 8'h04); rd8('hf2b, 8'hb0);      // A's write pointer: 1200
         rd8('hf20, 8'h04); rd8('hf21, 8'hb0);
@@ -85,7 +85,7 @@ module tb_asc_pt3;
         wr8('h801, 0);
         access(1, 13'h0400, 4'hf, 32'hff800040, q);
         rd8('hf21, 8'hb8);
-        access(0, 13'h1400, 4'hc, 0, q); check(q[31:16] === 16'h7f00, "8-bit sample");
+        access(0, 13'h1800, 4'hc, 0, q); check(q[31:16] === 16'h7f00, "8-bit sample");
         wr8('h803, 8'h80); rd8('hf21, 8'h00);
         // recording: silence arrives, half full raises bit 0
         wr8('h80a, 1); wr8('hf09, 0); wr8('hf29, 1);
