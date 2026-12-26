@@ -920,13 +920,29 @@ assign btb_new_meta = {btb_we, btb_wtag, btb_wcnt,                            //
                        cf_cand ? ex_dec.bi : ex_cf_bi,
                        cf_cand ? ex_insn[12:11] : ex_cf_bh};
 
+// The write lands a cycle after the commit that makes it, from registers (75
+// MHz: the row's choice, behind the branch's folding, was in front of the
+// compares below). It is a hint, and a sweep that starts meanwhile drops it.
+logic                    bw_we, bw_meta_we, bw_tgt_we, bw_way;
+logic [BTB_SET_BITS-1:0] bw_idx;
+btb_meta_t               bw_meta;
+logic [29:0]             bw_tgt;
+always_ff @(posedge clk) begin
+	bw_we      <= btb_we & ~reset;
+	bw_meta_we <= btb_wr_meta & ~reset;
+	bw_tgt_we  <= btb_we & btb_wtgt & ~reset;
+	bw_way     <= btb_wway;
+	bw_idx     <= btb_widx;
+	bw_meta    <= btb_new_meta;
+	bw_tgt     <= btb_wtgt_data;
+end
 // Whether the row read at this edge is the row written: the candidates
 // compared in parallel, the late grant/redirect control only selects.
 wire [BTB_SET_BITS-1:0] btb_next_idx = btb_pred_idx;
-(* keep = "true" *) wire btb_write_current = (btb_widx == btb_idx);
-(* keep = "true" *) wire btb_write_next = (btb_widx == btb_next_idx);
-(* keep = "true" *) wire btb_write_tgt = (btb_widx == btb_tgt_idx);
-(* keep = "true" *) wire btb_write_seq = (btb_widx == btb_seq_idx);
+(* keep = "true" *) wire btb_write_current = (bw_idx == btb_idx);
+(* keep = "true" *) wire btb_write_next = (bw_idx == btb_next_idx);
+(* keep = "true" *) wire btb_write_tgt = (bw_idx == btb_tgt_idx);
+(* keep = "true" *) wire btb_write_seq = (bw_idx == btb_seq_idx);
 wire btb_write_read = btb_rd_redir ? (br_taken ? btb_write_tgt : btb_write_seq) :
                       ahead_go ? btb_write_next : btb_write_current;
 
@@ -951,24 +967,24 @@ always_ff @(posedge clk) begin
 	// row index before comparison puts late fetch control in front of the
 	// equality check and its forwarding registers. (A clear is a write of
 	// the row with validity off.)
-	btb_forward0 <= btb_wr_meta & ~btb_wway & btb_write_read & ~reset;
-	btb_forward1 <= btb_wr_meta & btb_wway & btb_write_read & ~reset;
-	btb_write_meta <= btb_new_meta;
+	btb_forward0 <= bw_meta_we & ~bw_way & btb_write_read & ~reset;
+	btb_forward1 <= bw_meta_we & bw_way & btb_write_read & ~reset;
+	btb_write_meta <= bw_meta;
 	if (btb_sweep) begin
 		btb_meta0[btb_sweep_idx] <= '0;
 		btb_meta1[btb_sweep_idx] <= '0;
 	end
 	else begin
-		if (btb_wr_meta & ~btb_wway) btb_meta0[btb_widx] <= btb_new_meta;
-		if (btb_wr_meta & btb_wway) btb_meta1[btb_widx] <= btb_new_meta;
+		if (bw_meta_we & ~bw_way) btb_meta0[bw_idx] <= bw_meta;
+		if (bw_meta_we & bw_way) btb_meta1[bw_idx] <= bw_meta;
 	end
-	if (btb_we & btb_wtgt & ~btb_wway) btb_target0[btb_widx] <= btb_wtgt_data;
-	if (btb_we & btb_wtgt & btb_wway) btb_target1[btb_widx] <= btb_wtgt_data;
+	if (bw_tgt_we & ~bw_way) btb_target0[bw_idx] <= bw_tgt;
+	if (bw_tgt_we & bw_way) btb_target1[bw_idx] <= bw_tgt;
 	// replacement order a cycle late (a hint): the late commit decision
 	// enables only these three registers, not the LRU array's write
-	btb_lru_we  <= btb_we & ~reset;
-	btb_lru_idx <= btb_widx;
-	btb_lru_way <= btb_wway;
+	btb_lru_we  <= bw_we;
+	btb_lru_idx <= bw_idx;
+	btb_lru_way <= bw_way;
 	if (btb_lru_we) btb_lru[btb_lru_idx] <= ~btb_lru_way;
 	if (btb_sweep) begin
 		btb_sweep_idx <= btb_sweep_idx + 1'd1;
@@ -1304,7 +1320,9 @@ end
 wire   id_hold  = id_wait_xer & (ex_valid | ex_valid_q);
 assign id_to_ex = id_valid & ex_ready & ~id_hold;
 assign id_take  = id_to_ex | completion_push_alu;
-assign id_leave = (id_to_ex & (id_last | ~id_dvalid_q)) | completion_push_alu;
+// (an instruction that decodes as nothing has one operation: no sequence is
+// invalid; checked)
+assign id_leave = (id_to_ex & id_last) | completion_push_alu;
 
 // Read the prospective fetched word and next sequencer operation at every
 // edge. Late ID take selects a registered sample, never a RAM address. A
@@ -1393,17 +1411,11 @@ wire [31:0] gpr_rd_sc = gpr2_collision[4] ? gpr2_collision_value : gpr_collision
 // The bypass compares use the register numbers the reads used, registered
 // (the fetched word's, or the sequencer's next), not ID's decode of id_insn
 // (checked against it below).
-// ... and whether the instruction decodes at all, likewise registered: the
-// decoder's validity (a deep compare of id_insn) was in id_leave, so in
-// fetch_deliver (fan-out 260) and the read-address registers' enables, the
-// whole core's slowest family at 66 MHz (2026-10-24); checked below
-logic       id_dvalid_q;
 always_ff @(posedge clk) begin
 	if (fetch_deliver) begin
 		id_ra_q <= fetch_dec.ra;
 		id_rb_q <= fetch_dec.rb;
 		id_rc_q <= fetch_dec.rc;
-		id_dvalid_q <= fetch_dec.valid & ~fetch_word.isi;   // (a fetch that faulted is the word 0: invalid)
 	end
 	else if (gpr_seq_take) begin
 		id_ra_q <= seq_next_ra;
@@ -1416,8 +1428,8 @@ always_ff @(posedge clk)
 	                         (id_uop.rc_rd & (id_rc_q != id_uop.rc))))
 		$fatal(1, "ID's registered register numbers differ from its decode");
 always_ff @(posedge clk)
-	if (~reset & id_valid & (id_dvalid_q != id_dec.valid))
-		$fatal(1, "ID's registered validity differs from its decode");
+	if (~reset & id_valid & ~id_dec.valid & ~id_last)
+		$fatal(1, "an invalid instruction has a sequence");
 /* synthesis translate_on */
 // (a result in MEM that is no load's data is taken here already, so that an
 // address made of it does not wait for its forwarding in EX: ea_fwd)
@@ -1801,7 +1813,7 @@ function automatic exq_t exq_of(input dec_t d);   // (d: ID's operation; the res
 	exq_of.sync   = (id_insn[31:26] == 6'd31) & (id_insn[10:1] == 10'd598);
 	exq_of.simple = (d.unit == UNIT_FPU) & fp_simple_of(d.fc.op);
 	exq_of.elig   = (d.unit == UNIT_FPU) & ~fp_simple_of(d.fc.op) & d.frd_wr & ~id_seq_miss & ~id_fold & ~id_cf &
-	                id_first & (id_last | ~id_dec.valid);
+	                id_first & id_last;
 	exq_of.bad    = id_isi | ~id_dec.valid | id_x_spr | (d.priv & msr[MSR_PR]) | (d.fp_use & ~msr[MSR_FP]);
 	exq_of.tmiss  = id_cf ? ({id_cf_tgt, 2'b00} != id_pred) : ~sum_is(id_br_base, id_dec.imm, id_pred);
 endfunction
@@ -2136,7 +2148,7 @@ always_ff @(posedge clk) begin
 		2'b01: fo_count <= fo_count - 4'd1;
 		default: ;
 	endcase
-	if (fpu_flush | reset) begin
+	if (fpu_flush_q | reset) begin              // (a cycle late, as the unit's own: EX is empty meanwhile)
 		fo_head  <= 3'd0;
 		fo_tail  <= 3'd0;
 		fo_count <= 4'd0;
@@ -3162,7 +3174,7 @@ always_ff @(posedge clk) begin
 		ex_isi   <= id_isi;
 		ex_isi_info <= id_isi_info;
 		ex_first <= id_first;
-		ex_last  <= id_last | ~id_dec.valid;
+		ex_last  <= id_last;
 		ex_pred  <= id_pred;
 		ex_seq_miss_q <= id_seq_miss;
 		exq      <= exq_of(id_uop);

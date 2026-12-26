@@ -267,7 +267,7 @@ logic [63:0] simple_b;
 assign simple_result = ((ctl_q.op == FPU_SEL) & ~ka_q.nan & (ka_q.zero | ~ka_q.s)) ? c_q : simple_b;
 always_ff @(posedge clk) begin
 	simple_b      <= simple_now;
-	simple_rdy    <= take & req_simple & ~(resp_valid & resp_ready) & ~flush & ~reset;
+	simple_rdy    <= take & req_simple & ~(resp_valid & resp_ready) & ~reset;   // (flushed, its request is gone)
 end
 /* synthesis translate_off */
 always_ff @(posedge clk)
