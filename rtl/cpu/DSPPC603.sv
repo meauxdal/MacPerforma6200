@@ -1267,9 +1267,6 @@ assign id_leave = (id_to_ex & (id_last | ~id_dvalid_q)) | completion_push_alu;
 // not change across a sequenced instruction, so it needs only a fetch copy.
 wire gpr_write = wb_valid & wb_rd_wr & ~wb_rd[6];
 wire gpr_write2 = wb_valid & wb_upd;                       // a load with update's rA, at the same edge as rD
-// MEM's load with update: its rA (mem_result) for ID, which reads before
-// it is written (EX takes it from MEM's result as any forwarding)
-wire mem_upd_fwd = mem_valid & mem_upd;
 logic [31:0] gpr2_ram_fa, gpr2_ram_fb, gpr2_ram_fc, gpr2_ram_sa, gpr2_ram_sc;
 logic [4:0] gpr_lvt_q, gpr2_collision;
 logic [31:0] gpr2_collision_value;
@@ -1378,18 +1375,23 @@ always_ff @(posedge clk)
 	if (~reset & id_valid & (id_dvalid_q != id_dec.valid))
 		$fatal(1, "ID's registered validity differs from its decode");
 /* synthesis translate_on */
-wire [31:0] id_reg_a = (mem_upd_fwd & (mem_upd_ra == id_ra_q)) ? mem_result[31:0] :
+// (a result in MEM that is no load's data is taken here already, so that an
+// address made of it does not wait for its forwarding in EX: ea_fwd)
+function automatic logic mem_gives(input logic [5:0] r);
+	mem_gives = mem_valid & (mem_load ? (mem_upd & (mem_upd_ra == r)) : (mem_rd_wr & (mem_rd == {1'b0, r})));
+endfunction
+wire [31:0] id_reg_a = mem_gives(id_ra_q) ? mem_result[31:0] :
     (mo_valid & mo_upd & (mo_upd_ra == id_ra_q)) ? mo_result :
     (gpr_write2 & (wb_upd_ra == id_ra_q)) ? wb_upd_val :
     (gpr_write & (wb_rd[5:0] == id_ra_q)) ? wb_result[31:0] :
     gpr_held_ac ? gpr_held_a_value :
     gpr_from_sequence ? gpr_rd_sa : id_a_rs ? gpr_rd_fc : gpr_rd_fa;
-wire [31:0] id_reg_b = (mem_upd_fwd & (mem_upd_ra == id_rb_q)) ? mem_result[31:0] :
+wire [31:0] id_reg_b = mem_gives(id_rb_q) ? mem_result[31:0] :
     (mo_valid & mo_upd & (mo_upd_ra == id_rb_q)) ? mo_result :
     (gpr_write2 & (wb_upd_ra == id_rb_q)) ? wb_upd_val :
     (gpr_write & (wb_rd[5:0] == id_rb_q)) ? wb_result[31:0] :
     gpr_held_b ? gpr_held_b_value : id_b_ra ? gpr_rd_fa : gpr_rd_fb;
-wire [31:0] id_reg_c = (mem_upd_fwd & (mem_upd_ra == id_rc_q)) ? mem_result[31:0] :
+wire [31:0] id_reg_c = mem_gives(id_rc_q) ? mem_result[31:0] :
     (mo_valid & mo_upd & (mo_upd_ra == id_rc_q)) ? mo_result :
     (gpr_write2 & (wb_upd_ra == id_rc_q)) ? wb_upd_val :
     (gpr_write & (wb_rd[5:0] == id_rc_q)) ? wb_result[31:0] :
@@ -2924,7 +2926,7 @@ wire       fwd_mem_own = mem_valid;   // (if it leaves: fq_kill, at the use)
 wire fs_pop = mem_take & completion_pop & (~completion_queue[completion_head].fp | cq_h_we);
 wire fs_ex  = mem_take & ~completion_pop & fwd_ex_ok;
 wire fs_mem = ~mem_take & fwd_mem_own;
-function automatic logic [14:0] fwd_sel(input dec_t d);
+function automatic logic [14:0] fwd_sel(input dec_t d, input logic from_id);
 	logic [5:0] c_pop, c_ex, c_mem, m_mem, m_wb;
 	logic [2:0] u_ex, u_mem, u;
 	c_pop = rd_match(d, completion_queue[completion_head].rd);
@@ -2932,12 +2934,13 @@ function automatic logic [14:0] fwd_sel(input dec_t d);
 	c_mem = mem_rd_wr ? rd_match(d, mem_rd) : 6'd0;
 	m_mem = ({6{fs_pop}} & c_pop) | ({6{fs_ex}} & c_ex) | ({6{fs_mem}} & c_mem);
 	m_wb  = fwd_wb_v ? rd_match(d, fwd_wb_rd) : 6'd0;
+	if (from_id & ~mo_valid & ~mem_load) m_wb[5:3] = 3'd0;   // (ID has taken it: mem_gives)
 	u_ex  = ex_dec.upd ? ra_match(d, ex_dec.ra)  : 3'd0;
 	u_mem = mem_upd    ? ra_match(d, mem_upd_ra) : 3'd0;
 	u     = ({3{fs_ex}} & u_ex) | ({3{fs_mem}} & u_mem);
 	fwd_sel = {m_mem, m_wb, u};
 endfunction
-wire [14:0] fwd_sel_id = fwd_sel(id_uop_f);
+wire [14:0] fwd_sel_id = fwd_sel(id_uop_f, 1'b1);
 // EX's dependency on the older MEM slot (mo_dep): what mo_rd/mo_upd_ra will be
 // next cycle is MEM's newer slot's at a take, else the older slot's own; the
 // matches of ID's and EX's operands against both are found from registers and
@@ -2976,7 +2979,7 @@ always_ff @(posedge clk) begin
 	ld_own_q <= ~mem_take & dep_sel_nx[0];
 end
 assign mo_dep = mo_valid & mo_dep_q;
-wire [14:0] fwd_sel_ex = fwd_sel(ex_dec);
+wire [14:0] fwd_sel_ex = fwd_sel(ex_dec, 1'b0);
 always_ff @(posedge clk)
 	{fq_a_mem_r, fq_b_mem_r, fq_c_mem_r, fq_fa_mem_r, fq_fb_mem_r, fq_fc_mem_r,
 	 fq_a_wb, fq_b_wb, fq_c_wb, fq_fa_wb, fq_fb_wb, fq_fc_wb,
@@ -2988,9 +2991,13 @@ end
 
 /* synthesis translate_off */
 always_ff @(posedge clk) begin
+	if (~reset & ex_valid & ((fa_wb_c & ~fa_wb & ~fa_mem & (ex_a != wb_result[31:0])) |
+	                         (fb_wb_c & ~fb_wb & ~fb_mem & (ex_b != wb_result[31:0])) |
+	                         (fc_wb_c & ~fc_wb & ~fc_mem & (ex_c != wb_result[31:0]))))
+		$fatal(1, "an operand in WB is neither forwarded nor already taken");
 	if (~reset & ex_valid)
 		if ({fq_a_mem, fq_b_mem, fq_c_mem, fq_fa_mem, fq_fb_mem, fq_fc_mem,
-		     fa_wb, fb_wb, fc_wb, ffa_wb, ffb_wb, ffc_wb, fq_a_upd, fq_b_upd, fq_c_upd} !=
+		     fa_wb | fa_wb_c, fb_wb | fb_wb_c, fc_wb | fc_wb_c, ffa_wb, ffb_wb, ffc_wb, fq_a_upd, fq_b_upd, fq_c_upd} !=
 		    {fa_mem_c, fb_mem_c, fc_mem_c, ffa_mem_c, ffb_mem_c, ffc_mem_c,
 		     fa_wb_c, fb_wb_c, fc_wb_c, ffa_wb_c, ffb_wb_c, ffc_wb_c, fa_upd_c, fb_upd_c, fc_upd_c})
 			$fatal(1, "registered forwarding select differs from the compare");
