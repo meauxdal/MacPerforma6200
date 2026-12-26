@@ -37,16 +37,20 @@ module machine6200 #(
     input  logic        rxd_a, cts_a,
     output logic        txd_a, rts_a,
 
-    // the IDE disk on hps_io's block interface
-    input  logic        ide_mounted, img_readonly,
+    output logic signed [15:0] cd_left, cd_right,
+
+    // the disks on hps_io's block interface: IDE, CD-ROM (SCSI ID 3), SCSI
+    // disks with IDs 0 and 1
+    input  logic [3:0]  img_mounted,
+    input  logic        img_readonly,
     input  logic [63:0] img_size,
-    output logic [31:0] ide_lba,
-    output logic [5:0]  ide_blk_cnt,
-    output logic        ide_rd, ide_wr,
-    input  logic        ide_ack,
+    output logic [31:0] sd_lba [0:3],
+    output logic [5:0]  sd_blk_cnt [0:3],
+    output logic [3:0]  sd_rd, sd_wr,
+    input  logic [3:0]  sd_ack,
     input  logic [12:0] sd_buff_addr,
     input  logic [15:0] sd_buff_dout,
-    output logic [15:0] ide_buff_din,
+    output logic [15:0] sd_buff_din [0:3],
     input  logic        sd_buff_wr,
 
     input  logic [32:0] timestamp,
@@ -66,8 +70,8 @@ module machine6200 #(
     logic [255:0] vram_rdata;
     logic        video_selected, video_ready, video_error, vbl_irq;
     logic [31:0] video_rdata;
-    logic        ata_selected, ata_ready, ata_error, ata_irq;
-    logic [31:0] ata_rdata;
+    logic        disk_selected, disk_ready, disk_error, ata_irq, scsi_irq, scsi_drq;
+    logic [31:0] disk_rdata;
     logic        i2c_scl, i2c_sda, i2c_sda_release;
 
     /* verilator lint_off PINCONNECTEMPTY */
@@ -76,11 +80,11 @@ module machine6200 #(
         .mem_req, .mem_we, .mem_line, .mem_addr, .mem_be, .mem_wdata, .mem_ack, .mem_rdata,
         .vram_req, .vram_vin, .vram_addr, .vram_ack, .vram_rdata,
         .bus_valid, .bus_we, .bus_addr, .bus_wdata, .bus_be,
-        .ext_selected(video_selected || ata_selected),
-        .ext_ready((video_selected && video_ready) || (ata_selected && ata_ready)),
-        .ext_error((video_selected && video_error) || (ata_selected && ata_error)),
-        .ext_rdata((video_rdata & {32{video_selected}}) | (ata_rdata & {32{ata_selected}})),
-        .vbl_irq, .ata_irq, .scsi_irq(1'b0), .scsi_drq(1'b0),
+        .ext_selected(video_selected || disk_selected),
+        .ext_ready((video_selected && video_ready) || (disk_selected && disk_ready)),
+        .ext_error((video_selected && video_error) || (disk_selected && disk_error)),
+        .ext_rdata((video_rdata & {32{video_selected}}) | (disk_rdata & {32{disk_selected}})),
+        .vbl_irq, .ata_irq, .scsi_irq, .scsi_drq,
         .i2c_scl, .i2c_sda, .i2c_sda_release,
         .audio_l, .audio_r, .rxd_a, .cts_a, .txd_a, .rts_a,
         .c16_en(), .fd_phases(), .fd_enable_n(), .fd_hdsel(), .fd_wrdata(), .fd_wrreq_n(),
@@ -102,12 +106,12 @@ module machine6200 #(
         .hs, .vs, .hblank, .vblank, .de);
     /* verilator lint_on PINCONNECTEMPTY */
 
-    ata #(.CLK_HZ(CLK_HZ)) disk (
-        .clk, .reset, .fast(1'b0),
+    storage #(.CLK_HZ(CLK_HZ)) disks (
+        .clk, .reset, .ata_fast(1'b0),
         .bus_valid, .bus_we, .bus_addr, .bus_wdata, .bus_be,
-        .selected(ata_selected), .ready(ata_ready), .error(ata_error), .rdata(ata_rdata),
-        .vbl_irq, .ata_irq,
-        .img_mounted(ide_mounted), .img_readonly, .img_size,
-        .sd_lba(ide_lba), .sd_blk_cnt(ide_blk_cnt), .sd_rd(ide_rd), .sd_wr(ide_wr),
-        .sd_ack(ide_ack), .sd_buff_addr, .sd_buff_dout, .sd_buff_din(ide_buff_din), .sd_buff_wr);
+        .selected(disk_selected), .ready(disk_ready), .error(disk_error), .rdata(disk_rdata),
+        .vbl_irq, .ata_irq, .scsi_irq, .scsi_drq,
+        .img_mounted, .img_readonly, .img_size,
+        .sd_lba, .sd_blk_cnt, .sd_rd, .sd_wr, .sd_ack,
+        .sd_buff_addr, .sd_buff_dout, .sd_buff_din, .sd_buff_wr, .cd_left, .cd_right);
 endmodule

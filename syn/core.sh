@@ -14,6 +14,8 @@ cd "$root"
 commit=$(git rev-parse --short HEAD)
 until mkdir syn/build/.lock 2>/dev/null; do sleep 5; done
 trap 'rmdir "$root/syn/build/.lock"' EXIT
+# A flow started without the lock still has to finish first.
+while tasklist | grep -qiE 'quartus_(map|fit|asm|sta)'; do sleep 5; done
 dir="$root/syn/build/core"
 rm -rf "$dir"
 mkdir -p "$dir/local"

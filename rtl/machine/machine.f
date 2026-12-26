@@ -24,3 +24,7 @@ rtl/video/valkyrie_beam.sv
 rtl/video/valkyrie.sv
 rtl/storage/ata_disk.sv
 rtl/storage/ata.sv
+rtl/storage/ncr53c96.sv
+rtl/storage/cd_audio.sv
+rtl/storage/f108_scsi.sv
+rtl/storage/storage.sv

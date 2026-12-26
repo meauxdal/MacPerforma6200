@@ -1,4 +1,5 @@
 set_global_assignment -name SDC_FILE MacPerforma6200.sdc
+set_global_assignment -name SDC_FILE rtl/storage/storage.sdc
 # configs/video_startup_guard.qip reads these without naming them to Quartus.
 # Listed so that project archives have them.
 set_global_assignment -name MISC_FILE scripts/video_startup_guard.tcl
@@ -10,7 +11,7 @@ set_global_assignment -name QIP_FILE rtl/pll.qip
 set_global_assignment -name VERILOG_FILE rtl/pll_video.v
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/sdram.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/host/cuda_pram_host.sv
-set_global_assignment -name VERILOG_FILE rtl/host/se30_mouse_speed.v
+set_global_assignment -name VERILOG_FILE rtl/host/cd_mix.v
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/valkyrie_dot_clock.sv
 set_global_assignment -name QIP_FILE rtl/cpu/DSPPC603.qip
 
@@ -41,3 +42,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/valkyrie_beam.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/video/valkyrie.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/storage/ata_disk.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/storage/ata.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/storage/ncr53c96.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/storage/cd_audio.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/storage/f108_scsi.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/storage/storage.sv

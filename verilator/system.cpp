@@ -1,6 +1,6 @@
 // Runs the whole machine with a user-supplied ROM.
 //   system --rom FILE [--ms N] [--io FILE] [--frame FILE.ppm] [--ram MB]
-//          [--disk FILE] [--save FILE] [--load FILE] [--pc FILE] [--from-ms N]
+//          [--disk FILE] [--cd FILE] [--scsi0 FILE] [--save FILE] [--load FILE] [--pc FILE] [--from-ms N]
 // The disk image is read into memory; writes to it are not saved.
 // Times count from the CPU's release. --io writes one line per device access
 // in the format of the MAME reference's trace, repeats folded.
@@ -83,32 +83,33 @@ int main(int argc, char **argv) {
     uint64_t cycle = 0, released = 0;
     Screen screen;
     double phase = 0;
-    // The dot clock is 1209.6 MHz over the divider; its edges fall between
-    // the machine's, at most two a clock.
+    // The dot clock is 1209.6 MHz over the divider. Its edges ride on the
+    // machine clock's, which costs no extra evaluation below 75 MHz.
     auto tick = [&] {
         t.clk = 0; t.clk_video = 0; t.eval();
-        t.clk = 1; t.eval(); ++cycle;
         phase += 1209.6 / (t.dot_div < 21 ? 21 : t.dot_div) / MHZ;
-        while (phase >= 1) {
+        if (phase >= 1) {
             phase -= 1;
             screen.dot(t.vs, t.de, t.r, t.g, t.b);
-            t.clk_video = 1; t.eval();
-            t.clk_video = 0; t.eval();
+            t.clk_video = 1;
         }
+        t.clk = 1; t.eval(); ++cycle;
     };
     t.ram_size = unsigned(num("--ram", 8)) / 8;
     t.timestamp = 0; t.ps2_key = 0; t.ps2_mouse = 0;
     t.power_reset = 1; t.hold_reset = 0; t.mem_ack = 0;
-    t.monitor = 0; t.ddr_busy = 0; t.ddr_valid = 0; t.ide_mounted = 0; t.ide_ack = 0; t.sd_buff_wr = 0;
-    SdHost host(1, 1);
+    t.monitor = 0; t.ddr_busy = 0; t.ddr_valid = 0; t.img_mounted = 0; t.sd_ack = 0; t.sd_buff_wr = 0;
+    SdHost host(4, 1);
     host.latency_min = 2000; host.latency_max = 6000;
-    if (opt.count("--disk")) {
-        FILE *d = fopen(opt["--disk"].c_str(), "rb");
-        if (!d) { fprintf(stderr, "no disk image\n"); return 2; }
+    const char *slots[4] = {"--disk", "--cd", "--scsi0", "--scsi1"};
+    for (int i = 0; i < 4; ++i) {
+        if (!opt.count(slots[i])) continue;
+        FILE *d = fopen(opt[slots[i]].c_str(), "rb");
+        if (!d) { fprintf(stderr, "no image for %s\n", slots[i]); return 2; }
         fseek(d, 0, SEEK_END);
-        host.image[0].resize(ftell(d));
+        host.image[i].resize(ftell(d));
         rewind(d);
-        if (fread(host.image[0].data(), 1, host.image[0].size(), d) != host.image[0].size()) return 2;
+        if (fread(host.image[i].data(), 1, host.image[i].size(), d) != host.image[i].size()) return 2;
         fclose(d);
     }
     auto start = std::chrono::steady_clock::now();
@@ -124,9 +125,10 @@ int main(int argc, char **argv) {
         t.power_reset = 0;
         tick();
         t.timestamp = 0x100000000ull | 1766700000;
-        if (!host.image[0].empty()) {
-            t.img_size = host.image[0].size();
-            t.ide_mounted = 1; tick(); t.ide_mounted = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (host.image[i].empty()) continue;
+            t.img_size = host.image[i].size();
+            t.img_mounted = 1 << i; tick(); t.img_mounted = 0; tick();
         }
     }
     FILE *io = opt.count("--io") ? fopen(opt["--io"].c_str(), "w") : nullptr;
@@ -173,7 +175,10 @@ int main(int argc, char **argv) {
         const bool dv = !beats.empty() && beats.front().due <= cycle;
         uint64_t dq = 0;
         if (dv) { dq = vram[beats.front().at] | uint64_t(vram[beats.front().at + 1]) << 32; beats.pop_front(); }
-        host.tick([&](int) { return SdHost::Req{bool(t.ide_rd), bool(t.ide_wr), t.ide_lba, t.ide_blk_cnt + 1u, t.ide_buff_din}; });
+        host.tick([&](int i) {
+            return SdHost::Req{bool(t.sd_rd >> i & 1), bool(t.sd_wr >> i & 1), t.sd_lba[i],
+                               t.sd_blk_cnt[i] + 1u, t.sd_buff_din[i]};
+        });
         if (shot && released && (cycle - released) % shot == shot - 1) {
             char n[200];
             snprintf(n, sizeof n, "%s.%05u.ppm", opt["--frame"].c_str(), unsigned((cycle - released) / 1000 / MHZ));
@@ -214,7 +219,7 @@ int main(int argc, char **argv) {
         tick();
         t.mem_ack = m;
         t.ddr_valid = dv; if (dv) t.ddr_dout = dq;
-        t.ide_ack = host.out.ack & 1; t.sd_buff_addr = host.out.addr;
+        t.sd_ack = host.out.ack; t.sd_buff_addr = host.out.addr;
         t.sd_buff_dout = host.out.dout; t.sd_buff_wr = host.out.wr;
     }
     const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

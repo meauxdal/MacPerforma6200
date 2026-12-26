@@ -137,7 +137,7 @@ module primetime #(
     wire tip = !pb_drive[5] || pb_out[5];
     wire tack = !pb_drive[4] || pb_out[4];
     wire use_cuda = WITH_CUDA && cuda_enable;
-    if (WITH_CUDA) begin : cuda_host
+    generate if (WITH_CUDA) begin : cuda_host
         wire sda_release;
         cuda_link #(.CLK_HZ(CLK_HZ), .ROM_FILE(ROM_FILE), .HOST_STORAGE(HOST_STORAGE)) cuda (
             .clk, .reset(cuda_power_reset || !cuda_enable), .tip, .tack,
@@ -156,7 +156,7 @@ module primetime #(
         assign {cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n, cuda_nmi_n} = 5'b11111;
         assign {pram_h_rdata, pram_wr_stb, cuda_storage_ready} = {16'd0, 1'b0, 1'b1};
         assign {cuda_i2c_scl, cuda_i2c_sda} = 2'b11;
-    end
+    end endgenerate
 
     via6522 via1 (
         .clock(clk), .reset, .rising, .falling, .timer_tick(falling),

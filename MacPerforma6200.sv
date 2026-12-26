@@ -29,11 +29,13 @@ module emu (
 
 	// ------------------------------------------------------------- menu
 	// The workspace's notes/mac-osd.md has the rules. Bits in use: 0 to 12
-	// without 4, 13, 121 and 122. Bits 13 and 0 act when pressed.
+	// without 4, 13, 16, 17, 121 and 122. Bits 13 and 0 act when pressed.
 	`include "build_id.v"
 	localparam CONF_STR = {
 		"MacPerforma6200;UART57600:115200,MIDI;",
 		"SC0,IMGVHDHDA,HDD (IDE);",
+		"SC1,IMGVHDHDA,HDD (SCSI ID 0);",
+		"SC4,ISOTO*CUEBINCHD,CD-ROM (SCSI ID 3);",
 		"-;",
 		"H2H3O[3:1],Memory,8 MB,16 MB,24 MB,32 MB,40 MB,48 MB,64 MB;",
 		"h3O[3:1],Memory,8 MB,16 MB,24 MB,32 MB,40 MB,48 MB;",
@@ -45,6 +47,8 @@ module emu (
 		"P1O[6:5],Monitor,13-inch 640x480,12-inch 512x384,VGA 640x480,16-inch 832x624;",
 		"P1O[122:121],Aspect ratio,Original,Full Screen,[ARC1],[ARC2];",
 		"P1O[9:8],Scale,Normal,V-Integer,Narrower HV-Integer,Wider HV-Integer;",
+		"P1-;",
+		"P1O[17:16],CD volume,Full,3/4,1/2,Off;",
 
 		"P2,Input;",
 		"P2-;",
@@ -80,9 +84,10 @@ module emu (
 	wire  [26:0] ioctl_addr;
 	reg          ioctl_wait;
 
-	// The slots are those of every Mac core: 0 and 1 hard disks, 2 PRAM, 4
-	// the CD-ROM, 6 the floppy. 3 and 5 are Main's.
-	localparam   SLOTS = 3;
+	// The slots are those of every Mac core: 0 and 1 hard disks (here the
+	// first is the IDE one), 2 PRAM, 4 the CD-ROM, 6 the floppy. 3 and 5
+	// are Main's.
+	localparam   SLOTS = 5;
 	wire  [31:0] sd_lba [SLOTS];
 	wire   [5:0] sd_blk_cnt [SLOTS];
 	wire  [15:0] sd_buff_din [SLOTS];
@@ -92,11 +97,28 @@ module emu (
 	wire         sd_buff_wr;
 	wire         img_readonly;
 	wire  [63:0] img_size;
-	assign sd_lba[1] = 32'd0;
-	assign sd_blk_cnt[1] = 6'd0;
-	assign sd_buff_din[1] = 16'd0;
-	assign sd_rd[1] = 1'b0;
-	assign sd_wr[1] = 1'b0;
+	assign sd_lba[3] = 32'd0;
+	assign sd_blk_cnt[3] = 6'd0;
+	assign sd_buff_din[3] = 16'd0;
+	assign sd_rd[3] = 1'b0;
+	assign sd_wr[3] = 1'b0;
+
+	// The machine's order is IDE, CD-ROM, SCSI ID 0, SCSI ID 1.
+	wire  [31:0] m_lba [0:3];
+	wire   [5:0] m_blk_cnt [0:3];
+	wire  [15:0] m_buff_din [0:3];
+	wire   [3:0] m_rd, m_wr;
+	assign sd_lba[0] = m_lba[0];
+	assign sd_lba[1] = m_lba[2];
+	assign sd_lba[4] = m_lba[1];
+	assign sd_blk_cnt[0] = m_blk_cnt[0];
+	assign sd_blk_cnt[1] = m_blk_cnt[2];
+	assign sd_blk_cnt[4] = m_blk_cnt[1];
+	assign sd_buff_din[0] = m_buff_din[0];
+	assign sd_buff_din[1] = m_buff_din[2];
+	assign sd_buff_din[4] = m_buff_din[1];
+	assign {sd_rd[4], sd_rd[1:0]} = {m_rd[1], m_rd[2], m_rd[0]};
+	assign {sd_wr[4], sd_wr[1:0]} = {m_wr[1], m_wr[2], m_wr[0]};
 
 	reg          rom_ok;
 	wire         pending;
@@ -272,6 +294,10 @@ module emu (
 	assign UART_DTR = UART_DSR;
 	assign AUDIO_S   = 1'b1;
 	assign AUDIO_MIX = 2'd0;
+	wire signed [15:0] mac_l, mac_r, cd_l, cd_r;
+	cd_mix cd_mix (
+		.mac_l_in(mac_l), .mac_r_in(mac_r), .cd_l_in(cd_l), .cd_r_in(cd_r), .cd_vol(status[17:16]),
+		.out_l(AUDIO_L), .out_r(AUDIO_R));
 
 	wire  [7:0] r, g, b;
 	wire        hs, vs, de;
@@ -285,12 +311,13 @@ module emu (
 		.DDRAM_RD(DDRAM_RD), .DDRAM_DIN(DDRAM_DIN), .DDRAM_BE(DDRAM_BE), .DDRAM_WE(DDRAM_WE),
 		.clk_video(clk_vid), .video_reset(dot_moving), .dot_div(dot_div),
 		.r(r), .g(g), .b(b), .ce_pixel(), .hs(hs), .vs(vs), .hblank(), .vblank(), .de(de),
-		.audio_l(AUDIO_L), .audio_r(AUDIO_R),
+		.audio_l(mac_l), .audio_r(mac_r), .cd_left(cd_l), .cd_right(cd_r),
 		.rxd_a(UART_RXD), .cts_a(UART_CTS), .txd_a(txd), .rts_a(rts),
-		.ide_mounted(img_mounted[0]), .img_readonly(img_readonly), .img_size(img_size),
-		.ide_lba(sd_lba[0]), .ide_blk_cnt(sd_blk_cnt[0]), .ide_rd(sd_rd[0]), .ide_wr(sd_wr[0]),
-		.ide_ack(sd_ack[0]), .sd_buff_addr(sd_buff_addr), .sd_buff_dout(sd_buff_dout),
-		.ide_buff_din(sd_buff_din[0]), .sd_buff_wr(sd_buff_wr),
+		.img_mounted({1'b0, img_mounted[1], img_mounted[4], img_mounted[0]}),
+		.img_readonly(img_readonly), .img_size(img_size),
+		.sd_lba(m_lba), .sd_blk_cnt(m_blk_cnt), .sd_rd(m_rd), .sd_wr(m_wr),
+		.sd_ack({1'b0, sd_ack[1], sd_ack[4], sd_ack[0]}), .sd_buff_addr(sd_buff_addr),
+		.sd_buff_dout(sd_buff_dout), .sd_buff_din(m_buff_din), .sd_buff_wr(sd_buff_wr),
 		.timestamp(timestamp), .pram_h_we(pram_h_we), .pram_h_addr(pram_h_addr),
 		.pram_h_wdata(pram_h_zero ? 16'd0 : sd_buff_dout), .pram_h_rdata(sd_buff_din[2]),
 		.pram_wr_stb(pram_wr_stb), .ps2_key({ps2_key[10:9], key}), .ps2_mouse(mouse));
