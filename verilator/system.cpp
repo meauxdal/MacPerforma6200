@@ -1,6 +1,6 @@
 // Runs the whole machine with a user-supplied ROM.
 //   system --rom FILE [--ms N] [--io FILE] [--frame FILE.ppm] [--ram MB]
-//          [--disk FILE] [--cd FILE] [--scsi0 FILE] [--save FILE] [--load FILE] [--pc FILE] [--from-ms N]
+//          [--disk FILE] [--cd FILE] [--scsi0 FILE] [--floppy FILE] [--save FILE] [--load FILE] [--pc FILE] [--from-ms N]
 // The disk image is read into memory; writes to it are not saved.
 // Times count from the CPU's release. --io writes one line per device access
 // in the format of the MAME reference's trace, repeats folded.
@@ -99,10 +99,10 @@ int main(int argc, char **argv) {
     t.timestamp = 0; t.ps2_key = 0; t.ps2_mouse = 0;
     t.power_reset = 1; t.hold_reset = 0; t.mem_ack = 0;
     t.monitor = 0; t.ddr_busy = 0; t.ddr_valid = 0; t.img_mounted = 0; t.sd_ack = 0; t.sd_buff_wr = 0;
-    SdHost host(4, 1);
+    SdHost host(5, 1);
     host.latency_min = 2000; host.latency_max = 6000;
-    const char *slots[4] = {"--disk", "--cd", "--scsi0", "--scsi1"};
-    for (int i = 0; i < 4; ++i) {
+    const char *slots[5] = {"--disk", "--cd", "--scsi0", "--scsi1", "--floppy"};
+    for (int i = 0; i < 5; ++i) {
         if (!opt.count(slots[i])) continue;
         FILE *d = fopen(opt[slots[i]].c_str(), "rb");
         if (!d) { fprintf(stderr, "no image for %s\n", slots[i]); return 2; }
@@ -125,7 +125,7 @@ int main(int argc, char **argv) {
         t.power_reset = 0;
         tick();
         t.timestamp = 0x100000000ull | 1766700000;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             if (host.image[i].empty()) continue;
             t.img_size = host.image[i].size();
             t.img_mounted = 1 << i; tick(); t.img_mounted = 0; tick();
@@ -176,6 +176,7 @@ int main(int argc, char **argv) {
         uint64_t dq = 0;
         if (dv) { dq = vram[beats.front().at] | uint64_t(vram[beats.front().at + 1]) << 32; beats.pop_front(); }
         host.tick([&](int i) {
+            if (i == 4) return SdHost::Req{bool(t.sd_rd >> 4 & 1), bool(t.sd_wr >> 4 & 1), t.fd_lba, 1u, t.fd_buff_din};
             return SdHost::Req{bool(t.sd_rd >> i & 1), bool(t.sd_wr >> i & 1), t.sd_lba[i],
                                t.sd_blk_cnt[i] + 1u, t.sd_buff_din[i]};
         });

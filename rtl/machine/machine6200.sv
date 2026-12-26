@@ -53,6 +53,13 @@ module machine6200 #(
     output logic [15:0] sd_buff_din [0:3],
     input  logic        sd_buff_wr,
 
+    // the floppy, one block at a time
+    input  logic        fd_mounted, fd_write_en,
+    output logic [31:0] fd_lba,
+    output logic        fd_rd, fd_wr,
+    input  logic        fd_ack,
+    output logic [15:0] fd_buff_din,
+
     input  logic [32:0] timestamp,
     input  logic        pram_h_we,
     input  logic [6:0]  pram_h_addr,
@@ -74,10 +81,61 @@ module machine6200 #(
     logic [31:0] disk_rdata;
     logic        i2c_scl, i2c_sda, i2c_sda_release;
 
+    // ------------------------------------------ memory: the CPU, the floppy
+    // The floppy's image lies at 0600000, 2 MB, a halfword an access. It
+    // gets the port in the gaps between the CPU's requests.
+    logic        b_req, b_we, b_line, b_ack;
+    logic [26:2] b_addr;
+    logic [3:0]  b_be;
+    logic [255:0] b_wdata;
+    logic        dk_req, dk_we, dk_ack, dk_owns;
+    logic [23:0] dk_addr;
+    logic [15:0] dk_wdata, dk_rdata;
+    always_ff @(posedge clk) begin
+        if (power_reset) begin
+            dk_owns <= 1'b0;
+            dk_ack <= 1'b0;
+        end else begin
+            if (!dk_req) dk_ack <= 1'b0;
+            if (dk_owns) begin
+                if (mem_ack) begin
+                    dk_owns <= 1'b0;
+                    dk_ack <= 1'b1;
+                    dk_rdata <= dk_addr[0] ? mem_rdata[15:0] : mem_rdata[31:16];
+                end
+            end else if (dk_req && !dk_ack && !b_req)
+                dk_owns <= 1'b1;
+        end
+    end
+    assign mem_req = dk_owns || b_req;
+    assign mem_we = dk_owns ? dk_we : b_we;
+    assign mem_line = !dk_owns && b_line;
+    assign mem_addr = dk_owns ? {6'b000011, dk_addr[19:1]} : b_addr;
+    assign mem_be = !dk_owns ? b_be : dk_addr[0] ? 4'b0011 : 4'b1100;
+    assign mem_wdata = {b_wdata[255:32], dk_owns ? {2{dk_wdata}} : b_wdata[31:0]};
+    assign b_ack = mem_ack && !dk_owns;
+
+    logic        swim_stb, swim_rw, fd_hdsel, c16_en, c32_en;
+    logic [2:0]  swim_rs;
+    logic [7:0]  swim_wdata, swim_rdata;
+    rate_enable #(.CLK_HZ(CLK_HZ), .RATE_HZ(15_667_200)) c16_rate (
+        .clk, .nreset(1'b1), .ce(1'b1), .tick(c16_en));
+    rate_enable #(.CLK_HZ(CLK_HZ), .RATE_HZ(31_334_400)) c32_rate (
+        .clk, .nreset(1'b1), .ce(1'b1), .tick(c32_en));
+    floppy floppy (
+        .clk, .c16_en, .swim_en(c32_en), .pll_locked(!power_reset), .mac_reset_n(!reset),
+        .hdsel(fd_hdsel), .sel(swim_stb), .rw(swim_rw), .addr(swim_rs),
+        .wdata(swim_wdata), .rdata(swim_rdata),
+        .img_mounted(fd_mounted), .img_size, .img_readonly, .write_en(fd_write_en),
+        .sd_lba(fd_lba), .sd_rd(fd_rd), .sd_wr(fd_wr), .sd_ack(fd_ack),
+        .sd_buff_addr(sd_buff_addr[7:0]), .sd_buff_dout, .sd_buff_wr, .sd_buff_din(fd_buff_din),
+        .dk_req, .dk_we, .dk_addr, .dk_wdata, .dk_rdata, .dk_ack);
+
     /* verilator lint_off PINCONNECTEMPTY */
     perf6200 #(.CLK_HZ(CLK_HZ), .CUDA_ROM(CUDA_ROM)) board (
         .clk, .power_reset, .hold_reset, .reset, .ram_size,
-        .mem_req, .mem_we, .mem_line, .mem_addr, .mem_be, .mem_wdata, .mem_ack, .mem_rdata,
+        .mem_req(b_req), .mem_we(b_we), .mem_line(b_line), .mem_addr(b_addr), .mem_be(b_be),
+        .mem_wdata(b_wdata), .mem_ack(b_ack), .mem_rdata,
         .vram_req, .vram_vin, .vram_addr, .vram_ack, .vram_rdata,
         .bus_valid, .bus_we, .bus_addr, .bus_wdata, .bus_be,
         .ext_selected(video_selected || disk_selected),
@@ -87,8 +145,7 @@ module machine6200 #(
         .vbl_irq, .ata_irq, .scsi_irq, .scsi_drq,
         .i2c_scl, .i2c_sda, .i2c_sda_release,
         .audio_l, .audio_r, .rxd_a, .cts_a, .txd_a, .rts_a,
-        .c16_en(), .fd_phases(), .fd_enable_n(), .fd_hdsel(), .fd_wrdata(), .fd_wrreq_n(),
-        .fd_rd(1'b1),
+        .swim_stb, .swim_rw, .swim_rs, .swim_wdata, .swim_rdata, .fd_hdsel,
         .timestamp, .pram_h_we, .pram_h_addr, .pram_h_wdata, .pram_h_rdata, .pram_wr_stb,
         .storage_ready(), .ps2_key, .ps2_mouse);
 
@@ -98,8 +155,8 @@ module machine6200 #(
         .selected(video_selected), .ready(video_ready), .error(video_error),
         .rdata(video_rdata), .irq(vbl_irq),
         .scl(i2c_scl), .sda(i2c_sda), .sda_release(i2c_sda_release),
-        .vram_req, .vram_we(mem_we), .vram_line(mem_line), .vram_vin, .vram_addr,
-        .vram_be(mem_be), .vram_wdata(mem_wdata), .vram_ack, .vram_rdata,
+        .vram_req, .vram_we(b_we), .vram_line(b_line), .vram_vin, .vram_addr,
+        .vram_be(b_be), .vram_wdata(b_wdata), .vram_ack, .vram_rdata,
         .DDRAM_CLK, .DDRAM_BUSY, .DDRAM_BURSTCNT, .DDRAM_ADDR, .DDRAM_DOUT, .DDRAM_DOUT_READY,
         .DDRAM_RD, .DDRAM_DIN, .DDRAM_BE, .DDRAM_WE,
         .dot_div, .late_lines(), .clk_video, .ce_pixel, .r, .g, .b,

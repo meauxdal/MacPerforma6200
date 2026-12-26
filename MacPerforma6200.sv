@@ -29,10 +29,13 @@ module emu (
 
 	// ------------------------------------------------------------- menu
 	// The workspace's notes/mac-osd.md has the rules. Bits in use: 0 to 12
-	// without 4, 13, 16, 17, 121 and 122. Bits 13 and 0 act when pressed.
+	// without 4, 13 to 17, 121 and 122. Bits 13 and 0 act when pressed.
 	`include "build_id.v"
 	localparam CONF_STR = {
 		"MacPerforma6200;UART57600:115200,MIDI;",
+		"S6,DSKIM*DC*,Floppy;",
+		"O[15],Floppy write,Off,On;",
+		"-;",
 		"SC0,IMGVHDHDA,HDD (IDE);",
 		"SC1,IMGVHDHDA,HDD (SCSI ID 0);",
 		"SC4,ISOTO*CUEBINCHD,CD-ROM (SCSI ID 3);",
@@ -87,7 +90,7 @@ module emu (
 	// The slots are those of every Mac core: 0 and 1 hard disks (here the
 	// first is the IDE one), 2 PRAM, 4 the CD-ROM, 6 the floppy. 3 and 5
 	// are Main's.
-	localparam   SLOTS = 5;
+	localparam   SLOTS = 7;
 	wire  [31:0] sd_lba [SLOTS];
 	wire   [5:0] sd_blk_cnt [SLOTS];
 	wire  [15:0] sd_buff_din [SLOTS];
@@ -102,6 +105,12 @@ module emu (
 	assign sd_buff_din[3] = 16'd0;
 	assign sd_rd[3] = 1'b0;
 	assign sd_wr[3] = 1'b0;
+	assign sd_lba[5] = 32'd0;
+	assign sd_blk_cnt[5] = 6'd0;
+	assign sd_buff_din[5] = 16'd0;
+	assign sd_rd[5] = 1'b0;
+	assign sd_wr[5] = 1'b0;
+	assign sd_blk_cnt[6] = 6'd0;
 
 	// The machine's order is IDE, CD-ROM, SCSI ID 0, SCSI ID 1.
 	wire  [31:0] m_lba [0:3];
@@ -318,6 +327,8 @@ module emu (
 		.sd_lba(m_lba), .sd_blk_cnt(m_blk_cnt), .sd_rd(m_rd), .sd_wr(m_wr),
 		.sd_ack({1'b0, sd_ack[1], sd_ack[4], sd_ack[0]}), .sd_buff_addr(sd_buff_addr),
 		.sd_buff_dout(sd_buff_dout), .sd_buff_din(m_buff_din), .sd_buff_wr(sd_buff_wr),
+		.fd_mounted(img_mounted[6]), .fd_write_en(status[15]), .fd_lba(sd_lba[6]), .fd_rd(sd_rd[6]),
+		.fd_wr(sd_wr[6]), .fd_ack(sd_ack[6]), .fd_buff_din(sd_buff_din[6]),
 		.timestamp(timestamp), .pram_h_we(pram_h_we), .pram_h_addr(pram_h_addr),
 		.pram_h_wdata(pram_h_zero ? 16'd0 : sd_buff_dout), .pram_h_rdata(sd_buff_din[2]),
 		.pram_wr_stb(pram_wr_stb), .ps2_key({ps2_key[10:9], key}), .ps2_mouse(mouse));

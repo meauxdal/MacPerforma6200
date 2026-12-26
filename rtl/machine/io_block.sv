@@ -1,5 +1,5 @@
 // The rest of PrimeTime III and F108's serial port on the I/O bus: the SCC,
-// the SWIM II, the sound chip and the configuration registers. One access is
+// the SWIM II's bus cycle, the sound chip and the configuration registers. One access is
 // in progress at a time and every answer is registered.
 module io_block #(
     parameter integer CLK_HZ = 75_000_000
@@ -17,11 +17,11 @@ module io_block #(
     input  logic        rxd_a, cts_a,
     output logic        txd_a, rts_a,
 
-    // SWIM II to a drive
-    output logic        c16_en,
-    output logic [3:0]  fd_phases,
-    output logic        fd_enable_n, fd_hdsel, fd_wrdata, fd_wrreq_n,
-    input  logic        fd_rd
+    // the SWIM II, outside: one strobe an access, read data in the same clock
+    output logic        swim_stb, swim_rw,
+    output logic [2:0]  swim_rs,
+    output logic [7:0]  swim_wdata,
+    input  logic [7:0]  swim_rdata
 );
     // PrimeTime ignores address bits 23 to 18.
     wire space = bus_valid && bus_addr[31:24] == 8'h50;
@@ -131,18 +131,9 @@ module io_block #(
         .b_txd(), .b_txd_en(), .b_hsko(), .dbg());
 
     // ----------------------------------------------------- the floppy chip
-    logic [7:0] swim_now;
-    logic [3:0] ph_out, ph_oe;
-    rate_enable #(.CLK_HZ(CLK_HZ), .RATE_HZ(15_667_200)) c16_rate (
-        .clk, .nreset(1'b1), .ce(1'b1), .tick(c16_en));
-    assign fd_phases = ph_out | ~ph_oe;
-    always_ff @(posedge clk) if (strobe) swim_q <= swim_now;
-    lc475_swim2 swim (
-        .clk, .c16_en, .reset_n(!reset),
-        .sel(sel_swim), .strobe(strobe && sel_swim), .rw(!bus_we),
-        .rs(bus_addr[11:9]), .wdata(swim_byte), .rdata(swim_now),
-        .ph_out, .ph_oe, .ph_in(4'hf),
-        .enbl1_n(fd_enable_n), .enbl2_n(), .motoen_n(), .hdsel(fd_hdsel), .sel35(),
-        .rddata(fd_rd), .sense(fd_rd), .wrdata(fd_wrdata), .wrreq_n(fd_wrreq_n),
-        .dat1byte());
+    assign swim_stb = strobe && sel_swim;
+    assign swim_rw = !bus_we;
+    assign swim_rs = bus_addr[11:9];
+    assign swim_wdata = swim_byte;
+    always_ff @(posedge clk) if (strobe) swim_q <= swim_rdata;
 endmodule

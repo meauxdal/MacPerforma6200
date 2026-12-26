@@ -9,6 +9,7 @@
 //   0000000-03FFFFF  ROM
 //   0400000-041FFFF  L2 data, one word per 64-bit slot
 //   0420000-043FFFF  L2 tags, one word per slot
+//   0600000-07FFFFF  the floppy's image (machine6200.sv)
 //   0800000-         RAM
 //
 // An access nothing answers returns zero, as it does on the board, except in

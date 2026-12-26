@@ -40,10 +40,11 @@ module perf6200 #(
     input  logic        rxd_a, cts_a,
     output logic        txd_a, rts_a,
 
-    output logic        c16_en,
-    output logic [3:0]  fd_phases,
-    output logic        fd_enable_n, fd_hdsel, fd_wrdata, fd_wrreq_n,
-    input  logic        fd_rd,
+    output logic        swim_stb, swim_rw,
+    output logic [2:0]  swim_rs,
+    output logic [7:0]  swim_wdata,
+    input  logic [7:0]  swim_rdata,
+    output logic        fd_hdsel,       // VIA1 PA5
 
     input  logic [32:0] timestamp,
     input  logic        pram_h_we,
@@ -123,6 +124,8 @@ module perf6200 #(
     logic [31:0] via_rdata;
     logic io_selected, io_ready, sound_irq, scc_irq;
     logic [31:0] io_rdata;
+    logic [7:0] via1_pa;
+    assign fd_hdsel = via1_pa[5];
     logic tick60, tick60_edge;
     rate_enable #(.CLK_HZ(CLK_HZ), .RATE_HZ(120)) ca1_rate (
         .clk, .nreset(!reset), .ce(1'b1), .tick(tick60_edge));
@@ -134,7 +137,7 @@ module perf6200 #(
         .clk, .reset, .bus_valid, .bus_we, .bus_addr, .bus_be, .bus_wdata,
         .selected(via_selected), .ready(via_ready), .error(via_error), .rdata(via_rdata),
         .pa_in(8'h80), .pb_in(8'h08), .ca1(tick60), .ca2(1'b1), .cb1(1'b1), .cb2(1'b1),
-        .pa_out(), .pb_out(), .cuda_enable(1'b1), .cuda_power_reset(power_reset),
+        .pa_out(via1_pa), .pb_out(), .cuda_enable(1'b1), .cuda_power_reset(power_reset),
         .cuda_treq(), .cuda_cb1(), .cuda_cb2(), .cuda_host_reset_n, .cuda_nmi_n(nmi_n),
         .cuda_i2c_scl(i2c_scl), .cuda_i2c_sda(i2c_sda), .i2c_sda_release,
         .timestamp, .pram_h_we, .pram_h_addr, .pram_h_wdata, .pram_h_rdata,
@@ -148,7 +151,7 @@ module perf6200 #(
         .clk(host_clk), .reset, .bus_valid, .bus_we, .bus_addr, .bus_wdata, .bus_be,
         .selected(io_selected), .ready(io_ready), .rdata(io_rdata),
         .sound_irq, .scc_irq, .audio_l, .audio_r, .rxd_a, .cts_a, .txd_a, .rts_a,
-        .c16_en, .fd_phases, .fd_enable_n, .fd_hdsel, .fd_wrdata, .fd_wrreq_n, .fd_rd);
+        .swim_stb, .swim_rw, .swim_rs, .swim_wdata, .swim_rdata);
 
     always_ff @(posedge clk)
         ipl <= !nmi_n ? 3'd7 : scc_irq ? 3'd4 : via2_irq ? 3'd2 : via_irq ? 3'd1 : 3'd0;
