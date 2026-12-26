@@ -62,4 +62,4 @@ Give [Capella](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d
 
 ## On hardware
 
-Nothing has run on a MiSTer yet.
+**2026-12-26, build A00 (60 MHz, commit 3bdd518):** the DE10-Nano plays the startup chime and then the failure chime, as the simulation of the same commit did: a VIA2 write came back as a bus error (fixed in 1eb3fbc). The build meets all timing at 33,399 ALMs (80 %) and 279 RAM blocks.
