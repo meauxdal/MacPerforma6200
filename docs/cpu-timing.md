@@ -54,6 +54,7 @@ Built by `syn/core.sh`, seed 1. The slack is the worst setup slack of the machin
 | 7d69df2 | 75 MHz | -2.290 | 574 endpoints, register retiming off. The table below. It boots System 7.5.5 on hardware. |
 | 863799f | 75 MHz | -2.639 | 525 endpoints at 100 C (404 at -40 C, worst -2.463). The forwarded address into the memory unit's state, then `dcache.r_addr` at -1.827. Outside the CPU, the floppy decoder's cylinder into its memory address, -2.346 at -40 C. |
 | 90424db | 75 MHz | -2.810 | 658 endpoints at 100 C (344 at -40 C, worst -2.152). The grant below works: the memory unit's state fails only at -40 C, by 0.018, and `dcache.r_addr` by 0.469. The worst is now EX leaving: 447 of the 658 have their worst path from `mem_unit.cp` or `dcache.r_sure`. The floppy decoder is at -1.980 at -40 C. |
+| ebcaecf | 75 MHz | -2.005 | The best 75 MHz fit so far: total negative slack -138.120, from -454.163. The 20 worst paths, -2.005 to -1.704, all go from the CR (`cr_q`, `cr0_nz`) to the branch target buffer's RAM addresses: the branch decision choosing the redirect's row. The report covers those 20 at 100 C only; the rest and -40 C were not looked at. |
 
 Families of the 75 MHz build, worst slack of each. The counts are the coordinator's and count paths, not endpoints:
 
@@ -81,7 +82,7 @@ In 863799f the worst path carried EX's request (`mu_valid`, ready about 10 ns in
 - Whether a request passed through from EX would be granted (`mu_dir_go`) is found without knowing if there is one. The two meet at the memory unit's state, the MMU's `d_outstanding` and the cache's `r_v`. Held requests, and so `S_REQ1` and `S_RSP1`, see only their own grant, from registers. The cache already read its RAMs for every address, granted or not. The idea is BeBox's, whose data cache request has no grant (`notes/ppc603-cores.md` in the workspace).
 - The forwarded address's select is a register (`ea_wb_a`, `ea_wb_b`): cut 1 below.
 
-## EX leaving, not yet fitted
+## EX leaving
 
 In 90424db the worst path went from `mem_unit.cp` or `dcache.r_sure` through MEM's room (`mem_room`) and `ex_leave` to state that only steers predictions. About 11.5 ns of its 15.6 ns was wiring. That state no longer waits for MEM's room:
 
