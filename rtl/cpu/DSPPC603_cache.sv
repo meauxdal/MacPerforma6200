@@ -64,6 +64,9 @@ module DSPPC603_cache
 
 	// request port
 	input  logic        req,
+	input  logic        dir_go,              // a second requester's: granted if dir_req, found from can_take without it
+	input  logic        dir_req,
+	output logic        can,                 // a request in this cycle is taken
 	input  logic        we,
 	input  DSPPC603_pkg::ck_t kind,
 	input  logic [31:2] addr,
@@ -562,7 +565,12 @@ wire wr_sclash = wr_pend & (snoop_addr[IDXW+4:5] == wr_idx_q);
 wire word_hit = look & k_word & hit & ~unc & (~r_we | ~r_wt) & ~r_snoop;
 // (an uncached word's answer from its register takes the next request too)
 wire can_take = (idle | word_hit | (state == S_UANS)) & ~snoop_req & ~inval_all & ~inval_pend;
-assign gnt = can_take & req;
+assign can = can_take;
+assign gnt = (can_take & req) | (dir_go & dir_req);
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & dir_go & ~can_take) $fatal(1, "a request said to be granted is not taken");
+/* synthesis translate_on */
 wire payload_take = idle | word_hit | ((state == S_UANS) & ~snoop_req);
 wire payload_snoop = idle & snoop_req;   // a snoop's registers instead (it wins, when it goes)
 assign slow = (state != S_LOOK);

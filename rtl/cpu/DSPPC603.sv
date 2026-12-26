@@ -2737,8 +2737,11 @@ wire        ex_zero = (ex_dec.cop == CK_ZERO);
 // WB's result alone is forwarded: a load's data, to the address it makes.)
 // (by the registered select alone: if what it names is not in WB, wb_valid, it
 // is still in MEM and the access waits, ld_dep, mo_dep or ea_wait)
-wire [31:0] ea_a    = (fq_a_wb & ~ea_held) ? wb_result[31:0] : ex_a;
-wire [31:0] ea_b    = (fq_b_wb & ~ea_held) ? wb_result[31:0] : ex_b;
+// (that select, fq_a_wb & ~ea_held, is a register of its own: a gate with a
+// hundred loads was in front of every bit of the address; 75 MHz)
+logic       ea_wb_a, ea_wb_b;
+wire [31:0] ea_a    = ea_wb_a ? wb_result[31:0] : ex_a;
+wire [31:0] ea_b    = ea_wb_b ? wb_result[31:0] : ex_b;
 wire [31:0] ea_sum  = ea_a + ea_b;
 // (a value forwarded from MEM is captured in the waiting cycle as WB's is,
 // so either costs one cycle: ea_held)
@@ -3197,6 +3200,17 @@ always_ff @(posedge clk)
 	{fq_a_mem_r, fq_b_mem_r, fq_c_mem_r, fq_fa_mem_r, fq_fb_mem_r, fq_fc_mem_r,
 	 fq_a_wb, fq_b_wb, fq_c_wb, fq_fa_wb, fq_fb_wb, fq_fc_wb,
 	 fq_a_upd_r, fq_b_upd_r, fq_c_upd_r} <= id_to_ex ? fwd_sel_id : fwd_sel_ex;
+// (for the next cycle's operation, as fq_*_wb and ea_held will be)
+wire ea_held_nx = ea_held | (ea_wait & ~ex_stall_ops);
+always_ff @(posedge clk) begin
+	ea_wb_a <= id_to_ex ? fwd_sel_id[8] : fwd_sel_ex[8] & ~ea_held_nx;
+	ea_wb_b <= id_to_ex ? fwd_sel_id[7] : fwd_sel_ex[7] & ~ea_held_nx;
+end
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid & ((ea_wb_a != (fq_a_wb & ~ea_held)) | (ea_wb_b != (fq_b_wb & ~ea_held))))
+		$fatal(1, "the address's registered forwarding select differs");
+/* synthesis translate_on */
 always_ff @(posedge clk) begin
 	fq_own_q       <= ~mem_take;
 	mem_own_left_q <= mem_leave & ~mo_valid;
@@ -3500,6 +3514,8 @@ wire [2:0] le_data = ~le_on | (ex_dec.cop != CK_WORD) ? 3'b000 :
 logic        mu_held_same, mu_held_is_next, mu_held_is_1;
 logic [19:0] mu_held_page0, mu_held_page1, mu_held_page_next;
 logic        mu_req_dir, mu_req_held, mu_rv_hit, mu_rv_miss;
+logic        mu_dir_slot, mu_dir_go, mu_gnt_held, db_can, ib_can;
+assign mu_gnt = mu_gnt_held | (mu_dir_go & mu_req_dir);     // (the counters and the capture)
 logic        dc_hit, dc_rv_hit, dc_rv_miss, dc_rwide_hit;    // the data cache's answer before the choice of the way
 logic [CACHE_WAYS-1:0]       dc_way_sel;
 logic [CACHE_WAYS-1:0][31:0] dc_way_data, dc_way_next;
@@ -3559,7 +3575,9 @@ DSPPC603_mem_unit #(.WAYS (CACHE_WAYS)) mem_unit
 	.dbus_wdata  (mu_wdata),
 	.dbus_wide   (mu_wide),
 	.dbus_wdata_next (mu_wdata_next),
-	.dbus_gnt    (mu_gnt),
+	.dbus_dir_slot (mu_dir_slot),
+	.dbus_dir_go (mu_dir_go),
+	.dbus_gnt_held (mu_gnt_held),
 	.dbus_sure   (dc_wide_sure),
 	.dbus_unc_load (dc_unc_load),
 	.dbus_hit    (dc_hit),
@@ -3635,6 +3653,8 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.d_pre       (ex_leave & ~ex_abort & (ex_dec.mem_rd | ex_dec.mem_wr)),
 	.d_ea_next   (ex_ea),
 	.d_req_dir   (mu_req_dir),
+	.d_dir_slot  (mu_dir_slot),
+	.d_dir_go    (mu_dir_go),
 	.d_req_held  (mu_req_held),
 	.d_held_same (mu_held_same),
 	.d_dir_we    (ex_dec.mem_wr),
@@ -3661,7 +3681,7 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.d_ea        (mu_ea),
 	.d_cancel    (redir),
 	.d_xl_flush  (mem_fault | (ex_leave & (ex_exc | (ex_last & (is_rfi | is_mtmsr | is_xlate))))),
-	.d_gnt       (mu_gnt),
+	.d_gnt       (mu_gnt_held),
 	.d_rvalid    (mu_rvalid),
 	.d_rv_hit    (mu_rv_hit),
 	.d_rv_miss   (mu_rv_miss),
@@ -3683,7 +3703,7 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.dbus_ci     (db_ci),
 	.dbus_wt     (db_wt),
 	.dbus_page_wide (db_page_wide),
-	.dbus_gnt    (db_gnt),
+	.dbus_can    (db_can),
 	.dbus_rvalid (db_rvalid),
 	.dbus_rv_hit (dc_rv_hit),
 	.dbus_rv_miss (dc_rv_miss),
@@ -3762,6 +3782,9 @@ DSPPC603_cache #(.WRITABLE (0), .IDXW (IC_IDXW), .WAYS (CACHE_WAYS)) icache
 	.wt         (1'b0),
 	.page_wide  (1'b0),
 	.gnt        (ib_gnt),
+	.dir_go     (1'b0),
+	.dir_req    (1'b0),
+	.can        (ib_can),       // (not used: the fetch has one request)
 	.rvalid     (ib_rvalid),
 	.rdata      (ib_rdata),
 	/* verilator lint_off PINCONNECTEMPTY */
@@ -3820,6 +3843,9 @@ DSPPC603_cache #(.WRITABLE (1), .LATE_ANSWER (0), .IDXW (DC_IDXW), .WAYS (CACHE_
 	.wt         (db_wt),
 	.page_wide  (db_page_wide),
 	.gnt        (db_gnt),
+	.dir_go     (mu_dir_go),
+	.dir_req    (mu_req_dir),
+	.can        (db_can),
 	.rvalid     (db_rvalid),
 	.rdata      (db_rdata),
 	.lookup_hit (dc_hit),
@@ -4142,7 +4168,7 @@ assign trace_ctr     = tr_out.ctr;
 assign trace_fpscr   = tr_out.fpscr;
 assign trace_msr     = tr_out.msr;
 always_ff @(posedge clk) begin
-	trace_dreq  <= db_req & db_gnt & ~reset;
+	trace_dreq  <= db_gnt & ~reset;
 	trace_dwe   <= db_we;
 	trace_dkind <= db_kind;
 	trace_daddr <= db_addr;

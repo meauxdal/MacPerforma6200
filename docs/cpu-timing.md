@@ -52,6 +52,7 @@ Built by `syn/core.sh`, seed 1. The slack is the worst setup slack of the machin
 | abceab8 | 66.67 MHz | -2.036 | Cuda's 68HC05, which needed a multicycle constraint. The CPU's worst was -0.087, EX's handshake into the fetch address. |
 | b9b9966 | 66.67 MHz | -0.688 | Only the CPU: WB's data forwarded into the next address (`wb_valid` to `dcache.r_v`), and a store's placement. |
 | 7d69df2 | 75 MHz | -2.290 | 574 endpoints, register retiming off. The table below. It boots System 7.5.5 on hardware. |
+| 863799f | 75 MHz | -2.639 | 525 endpoints at 100 C (404 at -40 C, worst -2.463). The forwarded address into the memory unit's state, then `dcache.r_addr` at -1.827. Outside the CPU, the floppy decoder's cylinder into its memory address, -2.346 at -40 C. |
 
 Families of the 75 MHz build, worst slack of each. The counts are the coordinator's and count paths, not endpoints:
 
@@ -72,9 +73,16 @@ Families of the 75 MHz build, worst slack of each. The counts are the coordinato
 
 Outside the CPU the first is Capella's byte enables into the SCC, at -1.172.
 
+## The request's grant, not yet fitted
+
+In 863799f the worst path carried EX's request (`mu_valid`, ready about 10 ns into the cycle, behind the forwarded address, its adder and the alignment check) to the MMU, through the cache's grant and back into the memory unit's state, about 4 ns more. Two changes, neither of which moves an event by a cycle: the regression's cycle counts and counters are identical to those of 863799f.
+
+- Whether a request passed through from EX would be granted (`mu_dir_go`) is found without knowing if there is one. The two meet at the memory unit's state, the MMU's `d_outstanding` and the cache's `r_v`. Held requests, and so `S_REQ1` and `S_RSP1`, see only their own grant, from registers. The cache already read its RAMs for every address, granted or not. The idea is BeBox's, whose data cache request has no grant (`notes/ppc603-cores.md` in the workspace).
+- The forwarded address's select is a register (`ea_wb_a`, `ea_wb_b`): cut 1 below.
+
 ## The next cut
 
-None of this is written yet. It comes from reading those paths cell by cell, in the order of what it should gain.
+Cut 1 is written, not fitted. None of the others is. The list comes from reading those paths cell by cell, in the order of what it should gain.
 
 1. **The forwarded address (the hub).** `fq_a_wb & ~ea_held` is a gate with a fan-out of about 100 in front of every address bit. Register that select itself: its next value is ID's WB match as an operation enters EX, or EX's own match unless its operands are captured in this cycle. That should take a level and about 1.7 ns off every path that starts there.
 2. **The request into `dcache.r_v`.** Six levels follow the page matches. Give the cache the four matches, each already gated by its entry's ok, and make `r_v` one function: early terms, or a direct request it can take and any of the four.

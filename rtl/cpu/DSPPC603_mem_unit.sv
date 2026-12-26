@@ -82,7 +82,9 @@ module DSPPC603_mem_unit
 	output logic [31:0] dbus_wdata,  // in the answer's cycle, from the descriptor (the cache reads it then)
 	output logic        dbus_wide,
 	output logic [31:0] dbus_wdata_next,
-	input  logic        dbus_gnt,
+	output logic        dbus_dir_slot, // a request accepted now would be passed through (registers)
+	input  logic        dbus_dir_go,   // ... and, if there is one, is granted: found without it
+	input  logic        dbus_gnt_held, // the held request is granted
 	input  logic        dbus_sure,   // while answering (S_RSP0): the access is wide and the cache will answer it wide
 	input  logic        dbus_unc_load, // ... : it is an uncached load, whose bus may end it in an error: not passed
 	// the cache's answer before its choice of the way (see its ports)
@@ -192,6 +194,10 @@ wire [7:0]  bewin = bus_nbytes[3] ? 8'hFF : (ones >> bus_ea[1:0]);
 assign req_ready  = ~qv;
 assign pending_ungranted = (state == S_HOLD0);
 assign final_q    = last_word & ~dbus_unc_load;
+// (EX's request is the last thing known in its cycle: whether it would be
+// granted is found without it, and the two meet at the state and at the
+// cache's r_v; 75 MHz, it went through the MMU and the cache and back)
+assign dbus_dir_slot = first_slot;
 assign dbus_req_dir  = ~reset & req_valid & first_slot;
 assign dbus_req_held = ~reset & ((state == S_HOLD0) | (state == S_REQ1));
 assign dbus_req   = dbus_req_dir | dbus_req_held;
@@ -302,7 +308,7 @@ always_ff @(posedge clk)
 	if (~reset) begin
 		if (resp_valid != (dbus_rvalid & (dbus_fault | ((state == S_RSP0) & (~two_words | dbus_rwide)) | (state == S_RSP1))))
 			$fatal(1, "the memory unit's answer from its halves differs");
-		if (dbus_req_dir & dbus_gnt & (state != S_REQ0) & ~resp_valid)
+		if (dbus_req_dir & dbus_dir_go & (state != S_REQ0) & ~resp_valid)
 			$fatal(1, "a request was granted behind an access that has not answered");
 	end
 /* synthesis translate_on */
@@ -336,10 +342,10 @@ always_ff @(posedge clk) begin
 	if (dbus_rvalid & (state == S_RSP0)) word0_q <= dbus_rdata;
 
 	case (state)
-		S_REQ0: if (accept) state <= dbus_gnt ? S_RSP0 : S_HOLD0;
-		S_HOLD0: if (dbus_gnt) state <= S_RSP0;
+		S_REQ0: if (accept) state <= dbus_dir_go ? S_RSP0 : S_HOLD0;
+		S_HOLD0: if (dbus_gnt_held) state <= S_RSP0;
 		S_RSP0: if (dbus_rvalid & two_words & ~dbus_rwide & ~dbus_fault) state <= S_REQ1;
-		S_REQ1: if (dbus_gnt) state <= S_RSP1;
+		S_REQ1: if (dbus_gnt_held) state <= S_RSP1;
 		default: ;
 	endcase
 	if (finish) begin
@@ -347,7 +353,7 @@ always_ff @(posedge clk) begin
 		// cache took it), or the one waiting
 		if (accept) begin
 			cp    <= ~cp;
-			state <= (first_slot & dbus_gnt) ? S_RSP0 : S_HOLD0;
+			state <= dbus_dir_go ? S_RSP0 : S_HOLD0;
 		end
 		else if (qv) begin
 			cp    <= ~cp;
@@ -369,6 +375,7 @@ always_ff @(posedge clk) begin
 	if (~reset) begin
 		if ((state == S_RSP0) & dbus_sure & two_words & dbus_rvalid & ~dbus_rwide & ~dbus_fault)
 			$fatal(1, "a wide access said to be answered wide was not");
+		if (dbus_dir_go & ~first_slot) $fatal(1, "a request would be granted with no slot for it");
 		if (req_valid & qv) $fatal(1, "a third memory access was offered");
 		if ((state != S_REQ0) & (c.tw != two_words_of(c)))   // (one under way: written)
 			$fatal(1, "a descriptor's two-word flag differs");

@@ -84,6 +84,7 @@ module DSPPC603_mmu
 	// unit's registers (d_req_held): never both. A direct one is only granted
 	// or not; a miss, a fault or a walk starts from the held one (75 MHz)
 	input  logic        d_req_dir,
+	input  logic        d_dir_slot,           // d_req_dir, if EX has a request: known early, d_req_dir last of all
 	input  logic        d_req_held,
 	input  logic        d_held_same,          // d_req_held: the same request was presented in the last cycle
 	input  logic        d_dir_we,             // the direct request's d_we, and whether it is dcbz
@@ -108,7 +109,8 @@ module DSPPC603_mmu
 	input  logic [31:0] d_ea,                 // the access's effective address, for DAR
 	input  logic        d_cancel,             // an ungranted EX request was flushed
 	input  logic        d_xl_flush,           // MSR, BAT, SDR1 or SR may have changed: drop the cached translations
-	output logic        d_gnt,
+	output logic        d_dir_go,             // a direct request is granted, if there is one (without d_req_dir)
+	output logic        d_gnt,                // the held request is
 	output logic        d_rvalid,
 	output logic        d_rv_hit, d_rv_miss,  // d_rvalid if the cache's lookup hits, if it misses
 	output logic [31:0] d_rdata,
@@ -119,7 +121,7 @@ module DSPPC603_mmu
 	output logic [31:0] d_dsisr,
 	output logic [31:0] d_dar,
 
-	output logic        dbus_req,
+	output logic        dbus_req,             // the walker's or a held request; a direct one is d_dir_go & d_req_dir
 	output logic        dbus_we,
 	output DSPPC603_pkg::ck_t dbus_kind,
 	output logic [29:0] dbus_addr,
@@ -130,7 +132,7 @@ module DSPPC603_mmu
 	output logic        dbus_ci,              // the page is cache-inhibited
 	output logic        dbus_wt,              // ... write-through
 	output logic        dbus_page_wide,       // neither keeps an access from being answered wide
-	input  logic        dbus_gnt,
+	input  logic        dbus_can,             // the cache takes a request in this cycle, if there is one
 	input  logic        dbus_rvalid,
 	input  logic        dbus_rv_hit, dbus_rv_miss,
 	input  logic [31:0] dbus_rdata,
@@ -618,7 +620,7 @@ always_ff @(posedge clk) begin
 
 	if (tlbie) w_tlbie_seen <= 1'b1;
 
-	if (w_bus & w_dreq & dbus_gnt) w_out <= 1'b1;
+	if (w_bus & w_dreq & dbus_can) w_out <= 1'b1;
 	// (what it read is looked at a cycle later, from a register: 75 MHz)
 	w_rv <= w_out & dbus_rvalid & ~reset;
 	w_rd <= dbus_rdata;
@@ -753,18 +755,19 @@ always_ff @(posedge clk) begin
 		$fatal(1, "a data request is both direct and held");
 end
 /* synthesis translate_on */
-wire d_dreq = (d_state == D_IDLE) & ~w_bus & ((d_req_dir & d_ok_dir) | (d_req_held & d_ok_hit));
+wire d_dreq = (d_state == D_IDLE) & ~w_bus & d_req_held & d_ok_hit;
+(* keep = "true" *) wire d_dir_go_w = d_dir_slot & (d_state == D_IDLE) & ~w_bus & d_ok_dir & dbus_can;
+assign d_dir_go = d_dir_go_w;
 
 always_comb begin
 	d_rd    = 1'b0;
 	w_req_d = 1'b0;
 	d_gnt   = 1'b0;
 	case (d_state)
-		D_IDLE: if (d_req_dir)              d_gnt = dbus_gnt & ~w_bus;   // (dbus_gnt is of d_dreq)
-		else if (d_req_held) begin
+		D_IDLE: if (d_req_held) begin            // (a direct one: d_dir_go)
 			if (~d_lookup_ready & ~d_ready)  d_rd  = 1'b1;
 			else if (~d_ready)              ;      // wait for the registered lookup
-			else if (d_ok_hit)              d_gnt = dbus_gnt & ~w_bus;
+			else if (d_ok_hit)              d_gnt = dbus_can & ~w_bus;
 			// a fault found last cycle: granted now, from the registered
 			// outcome (answered from D_FAULT next); a miss or a changed-bit
 			// walk likewise leaves for D_WREQ now
@@ -868,7 +871,7 @@ always_ff @(posedge clk) begin
 	end
 
 	if (d_outstanding & dbus_rvalid) d_outstanding <= 1'b0;
-	if (d_dreq & dbus_gnt) d_outstanding <= 1'b1;
+	if ((d_dreq & dbus_can) | (d_dir_go_w & d_req_dir)) d_outstanding <= 1'b1;
 
 	if (reset) begin
 		d_state       <= D_IDLE;
