@@ -1,13 +1,13 @@
 # Macintosh Performa 6200CD for MiSTer
 
-A core for the 75 MHz PowerPC 603 Macintosh of 1995, on the DE10-Nano. It is in development: read the state below before expecting it to boot.
+A core for the 75 MHz PowerPC 603 Macintosh of 1995, on the DE10-Nano. It is in early development.
 
 ## State
 
-- **Simulation**: the complete machine runs the unmodified 6200 ROM through its hardware set-up, the Cuda start and the startup chime, with the same device accesses as MAME's 6200 driver up to that point.
-- **CPU timing**: the CPU alone reaches about 66 MHz of the 75 it needs. [docs/cpu-timing.md](docs/cpu-timing.md) has the work in progress. Until it closes, the project builds the whole machine at 60 MHz (`CPU_60MHZ` in the QSF).
-- **Hardware**: see the end of [docs/rom.md](docs/rom.md).
-- **Not there yet**: SCSI and the CD-ROM, the floppy drive, sound input, the video input.
+- **On a MiSTer**: boots System 7.5.5 from an IDE disk to the Finder, at 60 MHz. Video, sound, keyboard and mouse work. See the end of [docs/rom.md](docs/rom.md) for what was tried and how to make a disk that starts.
+- **CPU timing**: a real 6200 runs at 75 MHz. The unmodified CPU reaches about 66 by itself; [docs/cpu-timing.md](docs/cpu-timing.md) has the work in progress. Until it closes, `CPU_60MHZ` in the QSF builds the machine at 60 MHz.
+- **Untested on hardware**: SCSI disks, the CD-ROM, the floppy drive, the serial port.
+- **Not there yet**: sound input, the video input, a second-level cache.
 
 ## The machine
 

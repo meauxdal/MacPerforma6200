@@ -63,3 +63,9 @@ Give [Capella](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d
 ## On hardware
 
 **2026-12-26, build A00 (60 MHz, commit 3bdd518):** the DE10-Nano plays the startup chime and then the failure chime, as the simulation of the same commit did: a VIA2 write came back as a bus error (fixed in 1eb3fbc). The build meets all timing at 33,399 ALMs (80 %) and 279 RAM blocks.
+
+**2026-12-26, build A01 (60 MHz, commit 0158854):** without a disk it reaches the blinking floppy icon. With a System 7.5.5 IDE disk it starts to the Finder in about 40 seconds from the core's load, in color at 640×480, with the right time. Mouse, keyboard, menus and windows work, and "About This Macintosh" reports a Power Macintosh with 8,192K.
+
+### A disk that starts from IDE
+
+The ROM takes its IDE driver from the disk, and images made for SCSI Macs have none. The test disk joins the partition map and the `Apple_Driver_ATA` partitions of a Mac OS 9.2.2 image with the HFS partition of a System 7.5.5 one. The same image starts in MAME.
