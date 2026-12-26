@@ -1,215 +1,182 @@
-// Synthetic 603 port master and byte-addressed board model. All stimulus
-// changes on falling edges. Both interfaces sample on rising edges.
+// Capella between a 603 port master and models of its three targets, with
+// random wait states. Memory contents are checked against a shadow copy.
 `timescale 1ns/1ps
 module tb_capella;
     logic clk = 0, reset = 1;
     always #5 clk = ~clk;
-    logic mem_req = 0, mem_we, mem_line, mem_ack;
-    logic [31:2] mem_addr;
+    logic [3:0] ram_size = 4'd1;
+    logic cpu_req = 0, cpu_we = 0, cpu_line = 0, cpu_ack, cpu_err, ext_irq;
+    logic [31:2] cpu_addr = 0;
+    logic [3:0] cpu_be = 0;
+    logic [255:0] cpu_wdata = 0, cpu_rdata;
+    logic mem_req, mem_we, mem_line, mem_ack = 0;
+    logic [26:2] mem_addr;
     logic [3:0] mem_be;
-    logic [255:0] mem_wdata, mem_rdata;
-    logic overlay, fault, bus_valid, bus_we, bus_line, bus_rom, bus_ram;
-    logic [31:0] bus_addr, bus_wdata, bus_rdata;
+    logic [255:0] mem_wdata, mem_rdata = 0;
+    logic vram_req, vram_vin, vram_ack = 0;
+    logic [255:0] vram_rdata = 0;
+    logic bus_valid, bus_we, bus_ready = 0, bus_error = 0;
+    logic [31:0] bus_addr, bus_wdata, bus_rdata = 0;
     logic [3:0] bus_be;
-    logic bus_error = 0, bus_ready;
     logic [2:0] ipl = 0;
-    wire ext_irq, irq_selected;
-    wire [31:0] irq_rdata;
+    logic overlay, unmapped;
     capella dut (.*);
 
-    logic [7:0] ram [0:255];
-    logic [31:0] fifo;
-    integer pushes = 0, pops = 0, beats = 0, stalls = 0, cycles = 0;
-    // Always-ready and multi-cycle backpressure are both exercised.
-    logic slow = 1;
-    assign bus_ready = !slow || (cycles % 4 == 3);
-    always @* begin
-        if (bus_rom)
-            bus_rdata = 32'ha5000000 | {10'b0, bus_addr[21:0]};
-        else if (bus_ram)
-            bus_rdata = {ram[bus_addr[7:0]], ram[bus_addr[7:0]+1],
-                         ram[bus_addr[7:0]+2], ram[bus_addr[7:0]+3]};
-        else if (irq_selected)
-            bus_rdata = irq_rdata;
-        else
-            bus_rdata = fifo;
-    end
-
-    wire [71:0] payload = {bus_addr, bus_be, bus_wdata, bus_we, bus_line, bus_rom, bus_ram};
-    logic [71:0] held;
-    logic waiting = 0;
-    integer lane;
-    always @(posedge clk) begin
-        cycles <= cycles + 1;
-        if (cycles > 2000) $fatal(1, "watchdog at %h", {mem_addr,2'b00});
-        waiting <= !reset && bus_valid && !bus_ready;
-        held <= payload;
-        if (!reset) begin
-            if (waiting && (bus_valid !== 1 || payload !== held))
-                $fatal(1, "beat changed while stalled");
-            if (bus_valid && !bus_ready) stalls <= stalls + 1;
-            if (bus_valid && bus_ready) begin
-                beats <= beats + 1;
-                if (!bus_error) begin
-                    if (bus_ram && bus_we) begin
-                        for (lane = 0; lane < 4; lane = lane + 1)
-                            if (bus_be[3-lane])
-                                ram[bus_addr[7:0]+lane] <= bus_wdata[31-8*lane -: 8];
-                    end else if (!bus_ram && !bus_rom) begin
-                        if (bus_we) begin
-                            pushes <= pushes + 1;
-                            fifo <= bus_wdata;
-                        end else begin
-                            pops <= pops + 1;
-                            fifo <= 'x;
-                        end
-                    end
-                end
+    // ------------------------------------------------------------ targets
+    logic [31:0] mem [int unsigned];
+    function automatic logic [31:0] word(input int unsigned a);
+        word = mem.exists(a) ? mem[a] : a < 32'h100000 ? 32'ha5000000 | a : 32'd0;
+    endfunction
+    int mem_beats = 0, io_beats = 0, vram_beats = 0, lost = 0;
+    always @(posedge clk) if (unmapped) lost++;
+    initial forever begin
+        @(posedge clk);
+        if (mem_req && !mem_ack) begin
+            automatic int unsigned a = 32'(mem_addr);
+            repeat ($urandom_range(0, 4)) @(posedge clk);
+            if (mem_line) begin
+                for (int i = 0; i < 8; i++)
+                    if (mem_we) mem[(a & ~7) + i] = mem_wdata[255 - 32*i -: 32];
+                    else mem_rdata[255 - 32*i -: 32] <= word((a & ~7) + i);
+            end else begin
+                automatic logic [31:0] w = word(a);
+                for (int i = 0; i < 4; i++)
+                    if (mem_we && mem_be[i]) w[8*i +: 8] = mem_wdata[8*i +: 8];
+                if (mem_we) mem[a] = w;
+                mem_rdata <= {224'd0, w};
             end
+            mem_beats++;
+            mem_ack <= 1;
+            @(posedge clk) mem_ack <= 0;
         end
     end
+    initial forever begin
+        @(posedge clk);
+        if (vram_req && !vram_ack) begin
+            repeat ($urandom_range(0, 4)) @(posedge clk);
+            vram_beats++;
+            vram_rdata <= {8{32'h11223344}};
+            vram_ack <= 1;
+            @(posedge clk) vram_ack <= 0;
+        end
+    end
+    initial forever begin
+        @(posedge clk);
+        if (bus_valid && !bus_ready) begin
+            repeat ($urandom_range(0, 4)) @(posedge clk);
+            bus_ready <= 1;
+            bus_error <= bus_addr[7:0] == 8'hf0;
+            bus_rdata <= ~bus_addr;
+            @(posedge clk) bus_ready <= 0;
+            io_beats++;
+        end
+    end
 
-    task automatic restart;
-        begin
-            reset = 1;
-            mem_req = 0;
-            bus_error = 0;
-            repeat (2) @(negedge clk);
-            if ({fault,overlay,bus_valid,mem_ack} !== 4'b0100)
-                $fatal(1, "reset state");
-            reset = 0;
+    // ------------------------------------------------------------- master
+    int errors = 0;
+    logic [255:0] q;
+    logic err;
+    task automatic go(input logic w, input logic l, input logic [31:0] a,
+                      input logic [3:0] b, input logic [255:0] d);
+        @(negedge clk);
+        cpu_req = 1; cpu_we = w; cpu_line = l; cpu_addr = a[31:2]; cpu_be = b; cpu_wdata = d;
+        do @(posedge clk); while (!cpu_ack);
+        q = cpu_rdata; err = cpu_err;
+        @(negedge clk) cpu_req = 0;
+    endtask
+    task automatic rd(input logic [31:0] a, input logic [31:0] want);
+        go(0, 0, a, 4'hf, 0);
+        if (q[31:0] !== want || err) begin
+            $display("read %h: %h err %b, expected %h", a, q[31:0], err, want);
+            errors++;
         end
     endtask
-
-    // kind selects {ROM,RAM}. For writes, data is the bus payload.
-    // For reads it is the expected response, independent of the bus model.
-    task automatic transfer(input [31:0] addr, input [1:0] kind,
-                            input bit wr, input bit line, input [3:0] be,
-                            input [255:0] data);
-        integer n, start, count;
-        begin
-            start = beats;
-            count = line ? 8 : 1;
-            mem_req = 1;
-            mem_addr = addr[31:2];
-            mem_line = line;
-            mem_we = wr;
-            mem_be = be;
-            mem_wdata = wr ? data : '0;
-            forever begin
-                @(posedge clk);
-                n = beats - start;
-                if (fault !== 0) $fatal(1, "unexpected fault at %h", addr);
-                if (bus_valid) begin
-                    if (n >= count || bus_addr !== (line ? {addr[31:5],5'd0} : addr) + 4*n ||
-                        {bus_rom,bus_ram,bus_we,bus_line} !== {kind,wr,line} ||
-                        bus_be !== (line ? 4'hf : be))
-                        $fatal(1, "bad beat %0d at %h for %h", n,bus_addr,addr);
-                    if (wr && bus_wdata !== (line ? data[255-32*n -: 32] : data[31:0]))
-                        $fatal(1, "bad write data at %h", bus_addr);
-                end
-                if (mem_ack) begin
-                    if (n != count) $fatal(1, "%0d beats for %h", n,addr);
-                    if (!wr && (line ? mem_rdata !== data : mem_rdata[31:0] !== data[31:0]))
-                        $fatal(1, "read at %h returned %h expected %h", addr,mem_rdata,data);
-                    @(negedge clk);
-                    mem_req = 0;
-                    disable transfer;
-                end
-            end
-        end
+    task automatic wr(input logic [31:0] a, input logic [3:0] b, input logic [31:0] d);
+        go(1, 0, a, b, {224'd0, d});
+    endtask
+    task automatic check(input logic ok, input string what);
+        if (!ok) begin $display("failed: %s", what); errors++; end
     endtask
 
-    task automatic reject(input [31:0] addr, input bit wr, input bit line, input bit inject);
-        integer start;
-        begin
-            start = beats;
-            mem_req = 1;
-            mem_we = wr;
-            mem_addr = addr[31:2];
-            mem_line = line;
-            mem_be = 4'hf;
-            bus_error = inject;
-            while (!fault) begin
-                @(posedge clk);
-                if (mem_ack || (!inject && bus_valid)) $fatal(1, "accepted invalid %h", addr);
-                @(negedge clk);
-            end
-            bus_error = 0;
-            repeat (5) begin
-                @(posedge clk);
-                if ({fault,mem_ack,bus_valid,overlay} !== 4'b1001 || beats != start + inject)
-                    $fatal(1, "fault containment failed at %h", addr);
-            end
-            @(negedge clk);
-            restart();
-        end
-    endtask
-
-    localparam [255:0] PATTERN = {
-        32'h00112233,32'h44556677,32'h8899aabb,32'hccddeeff,
-        32'h01234567,32'h89abcdef,32'hdeadbeef,32'hc001d00d};
+    localparam CTRL = 32'h5300000c, DATA = 32'h51000000, TAG = 32'h52000000;
     initial begin
-        restart();
-        reject(32'h0,0,0,0);          // overlay still active
-        reject(32'hfff00100,1,0,0);   // read-only ROM
-        reject(32'h50000000,0,1,0);   // no speculative device fills
-        reject(32'h50000000,1,1,0);
-        reject(32'h80000000,0,0,0);
-        reject(32'h41000000,0,0,1);   // failed tap must preserve overlay
-        reject(32'h50000000,1,0,1);   // no FIFO push on bus error
-        // Abort a pending device write before the active beat can commit.
-        while (cycles % 4 != 0) @(negedge clk);
-        mem_req = 1;
-        mem_we = 1;
-        mem_addr = 30'h14000000;
-        repeat (2) @(negedge clk);
-        if ({bus_valid,bus_ready} !== 2'b10) $fatal(1, "expected stalled write");
-        restart();
-        transfer(32'hfff00100,2,0,0,15,32'ha5300100);
-        transfer(32'hff300100,2,0,0,15,32'ha5300100);
-        transfer(32'h40300100,2,0,0,15,32'ha5300100);
-        if (overlay !== 1) $fatal(1, "premature overlay release");
-        transfer(32'h41000000,2,0,0,15,32'ha5000000);
-        if (overlay !== 0) $fatal(1, "overlay still active");
-        transfer(0,1,1,1,0,PATTERN);
-        transfer(12,1,0,1,0,PATTERN); // nonzero word within a line
-        transfer(0,1,1,0,8,32'h11000000);
-        transfer(0,1,1,0,4,32'h00220000);
-        transfer(0,1,1,0,2,32'h00003300);
-        transfer(0,1,1,0,1,32'h00000044);
-        transfer(0,1,0,0,15,32'h11223344);
-        transfer(0,1,1,0,12,32'hffff0000);
-        transfer(0,1,1,0,3,32'h0000eeee);
-        transfer(0,1,0,0,15,32'hffffeeee);
-        transfer(32'h50000000,0,1,0,15,32'h12345678);
-        transfer(32'h50000000,0,0,0,15,32'h12345678);
-        slow = 0;
-        transfer(32'h007fffe0,1,1,1,15,PATTERN);
-        transfer(32'h007ffffc,1,0,1,15,PATTERN);
-        repeat (3) @(negedge clk);
-        if (pushes != 1 || pops != 1 || !stalls || mem_ack || bus_valid)
-            $fatal(1, "side effects or idle state");
-        $display("PASS: %0d beats, %0d stalled cycles, %0d FIFO push, %0d pop",
-                 beats,stalls,pushes,pops);
-        transfer(32'h53000024,0,0,0,1,7);
-        ipl = 1;
-        transfer(32'h53000024,0,0,0,1,6);
-        transfer(32'h5300001c,0,0,0,1,1);
-        transfer(32'h5300001c,0,1,0,8,0);
-        if (!ext_irq) $fatal(1, "wrong lane acknowledged IRQ");
-        transfer(32'h5300001c,0,1,0,1,0);
-        if (ext_irq) $fatal(1, "acknowledge failed with level still high");
-        ipl = 2;
-        transfer(32'h53000024,0,0,0,1,5);
-        if (!ext_irq) $fatal(1, "priority change failed to interrupt");
-        transfer(32'h5300001c,0,1,0,1,0);
-        ipl = 0;
-        transfer(32'h53000024,0,0,0,1,7);
-        if (!ext_irq) $fatal(1, "drop to zero failed to interrupt");
-        transfer(32'h53000000,0,1,0,15,0);
-        if (ext_irq) $fatal(1, "Capella reset register failed to clear IRQ");
-        $display("Capella IRQ PASS: pending, inverted IPL, byte lane, acknowledge and reset");
+        repeat (4) @(posedge clk);
+        @(negedge clk) reset = 0;
+        // the overlay hides RAM until the ROM is read at 410xxxxx
+        wr(32'h100, 4'hf, 32'hdeadbeef);
+        rd(32'h100, 0);
+        check(mem_beats == 0 && lost == 2, "overlay");
+        rd(32'hfff00100, 32'ha5000000 | (32'h300100 >> 2));
+        rd(32'h40300100, 32'ha5000000 | (32'h300100 >> 2));
+        check(overlay, "overlay still on");
+        rd(32'h41000004, 32'ha5000001);
+        check(!overlay, "overlay off");
+        // RAM: words, bytes, lines, the end of memory, ROM writes ignored
+        wr(32'h100, 4'hf, 32'h12345678);
+        wr(32'h100, 4'h4, 32'h00ab0000);
+        rd(32'h100, 32'h12ab5678);
+        wr(32'h7ffffc, 4'hf, 32'hcafef00d);
+        rd(32'h7ffffc, 32'hcafef00d);
+        wr(32'h800000, 4'hf, 32'h1); rd(32'h800000, 0); rd(32'h0, 0);
+        ram_size = 4'd8;
+        wr(32'h3fffffc, 4'hf, 32'h600df00d); rd(32'h3fffffc, 32'h600df00d);
+        rd(32'h7ffffc, 32'hcafef00d);
+        wr(32'h40000010, 4'hf, 0); rd(32'h40000010, 32'ha5000004);
+        for (int i = 0; i < 8; i++) q[255 - 32*i -: 32] = 32'h1000 + i;
+        go(1, 1, 32'h2040, 4'hf, q);
+        for (int i = 0; i < 8; i++) rd(32'h2040 + 4*i, 32'h1000 + i);
+        go(0, 1, 32'h2050, 4'hf, 0);
+        check(q[255:224] === 32'h1000 && q[31:0] === 32'h1007, "line read");
+        // L2 windows, as MAME's Capella answers
+        wr(DATA, 4'hf, 1); rd(DATA, 0);
+        wr(CTRL - 4, 4'hf, 2); rd(CTRL, 2);
+        wr(DATA, 4'hf, 32'h12345678); rd(DATA + 32'hc0004, 32'h12345678);
+        wr(DATA + 12, 4'h2, 32'hffffffff); rd(DATA + 8, 32'hff00);
+        wr(TAG + 4, 4'h1, 15); rd(TAG + 4, 32'h12345670);
+        wr(CTRL, 4'h1, 4);
+        wr(TAG + 4, 4'h1, 15); wr(TAG + 12, 4'h1, 15);
+        rd(TAG + 32'h40004, 32'h12345677); rd(TAG, 32'h12345678);
+        rd(TAG + 12, 32'hff0f);
+        wr(CTRL, 4'h1, 7);
+        wr(DATA, 4'hf, 0); wr(TAG + 4, 4'h1, 0); rd(TAG + 4, 32'h12345677);
+        wr(CTRL + 8, 4'h1, 5); rd(CTRL + 8, 5);
+        wr(32'h53000000, 4'hf, 0); rd(CTRL, 0); rd(CTRL + 8, 0); rd(DATA, 32'h12345678);
+        // interrupts: any change latches, an acknowledge clears
+        check(!ext_irq, "irq idle");
+        @(negedge clk) ipl = 1;
+        rd(32'h5300001c, 1); rd(32'h53000024, 6);
+        wr(32'h5300001c, 4'h1, 0); rd(32'h5300001c, 0);
+        @(negedge clk) ipl = 0;
+        rd(32'h5300001c, 1); wr(32'h53000018, 4'hf, 0); check(!ext_irq, "acknowledged");
+        // the other targets, one side effect each
+        rd(32'h5ffffffc, 32'ha55a2250);
+        rd(32'h50f01a00, ~32'h50f01a00);
+        wr(32'h50f01a00, 4'h8, 32'h7f000000);
+        check(io_beats == 2, "I/O beats");
+        go(0, 0, 32'h50f000f0, 4'hf, 0); check(err, "bus error from a device");
+        go(0, 1, 32'h50f01a00, 4'hf, 0); check(!err && io_beats == 3, "line to I/O");
+        rd(32'hf9001000, 32'h11223344); check(vram_beats == 1, "frame buffer");
+        go(0, 0, 32'h50f0a000, 4'hf, 0); check(err, "comm slot");
+        go(0, 0, 32'hfe000000, 4'hf, 0); check(err, "PDS slot");
+        go(0, 0, 32'he0000000, 4'hf, 0); check(err, "NuBus space");
+        rd(32'h60000000, 0);
+        // random traffic against the shadow
+        begin
+            automatic logic [31:0] shadow [256];
+            foreach (shadow[i]) begin shadow[i] = $urandom; wr(32'h10000 + 4*i, 4'hf, shadow[i]); end
+            repeat (4000) begin
+                automatic int i = $urandom_range(0, 255);
+                automatic logic [31:0] d = $urandom;
+                automatic logic [3:0] b = 4'($urandom);
+                if ($urandom_range(0, 1) == 1) begin
+                    wr(32'h10000 + 4*i, b, d);
+                    for (int k = 0; k < 4; k++) if (b[k]) shadow[i][8*k +: 8] = d[8*k +: 8];
+                end else rd(32'h10000 + 4*i, shadow[i]);
+            end
+        end
+        if (errors != 0) $fatal(1, "%0d errors", errors);
+        $display("Capella PASS");
         $finish;
     end
+    initial #5ms $fatal(1, "timeout");
 endmodule

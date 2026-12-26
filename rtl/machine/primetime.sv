@@ -1,6 +1,9 @@
 // PrimeTime III VIA windows. Capella holds the beat through ready.
 module primetime #(
-    parameter WITH_CUDA = 0
+    parameter integer CLK_HZ = 75_000_000,
+    parameter WITH_CUDA = 0,
+    parameter ROM_FILE = "cuda341s0788.hex",
+    parameter HOST_STORAGE = 0
 ) (
     input logic clk, reset,
     input logic bus_valid, bus_we,
@@ -12,28 +15,31 @@ module primetime #(
     input logic ca1, ca2, cb1, cb2,
     output logic [7:0] pa_out, pb_out,
     input logic cuda_enable, cuda_power_reset,
-    output logic cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n,
+    output logic cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n, cuda_nmi_n,
     output logic cuda_i2c_scl, cuda_i2c_sda,
+    input logic i2c_sda_release,        // targets outside, 1 = released
+    input logic [32:0] timestamp,
+    input logic pram_h_we,
+    input logic [6:0] pram_h_addr,
+    input logic [15:0] pram_h_wdata,
+    output logic [15:0] pram_h_rdata,
+    output logic pram_wr_stb, cuda_storage_ready,
+    input logic [10:0] ps2_key,
+    input logic [24:0] ps2_mouse,
     output logic irq,
     input logic [7:0] slots_n, buttons,
     input logic scsi_irq, scsi_drq, sound_irq,
     output logic irq2
 );
-    // 75 MHz * 1632 / 78125 = twice the 783.36 kHz E clock.
-    logic [16:0] phase;
-    logic high;
-    wire edge_en = phase >= 17'd76493;
+    // Twice the 783.36 kHz E clock.
+    logic high, edge_en;
     wire rising = edge_en && !high;
     wire falling = edge_en && high;
-    always_ff @(posedge clk) begin
-        if (reset) begin
-            phase <= 0;
-            high <= 0;
-        end else begin
-            phase <= edge_en ? phase - 17'd76493 : phase + 17'd1632;
-            if (edge_en) high <= !high;
-        end
-    end
+    rate_enable #(.CLK_HZ(CLK_HZ), .RATE_HZ(1_566_720)) e_rate (
+        .clk, .nreset(!reset), .ce(1'b1), .tick(edge_en));
+    always_ff @(posedge clk)
+        if (reset) high <= 0;
+        else if (edge_en) high <= !high;
 
     logic [7:0] din, pseudo_data;
     wire [7:0] dout;
@@ -133,19 +139,22 @@ module primetime #(
     wire use_cuda = WITH_CUDA && cuda_enable;
     if (WITH_CUDA) begin : cuda_host
         wire sda_release;
-        cuda_link cuda (
+        cuda_link #(.CLK_HZ(CLK_HZ), .ROM_FILE(ROM_FILE), .HOST_STORAGE(HOST_STORAGE)) cuda (
             .clk, .reset(cuda_power_reset || !cuda_enable), .tip, .tack,
             .via_data_release(!cb2_drive || cb2_out),
             .treq(cuda_treq), .via_clock(cuda_cb1), .via_data(cuda_cb2),
-            .host_reset_n(cuda_host_reset_n),
-            .i2c_sda_release(sda_release), .i2c_scl(cuda_i2c_scl), .i2c_sda(cuda_i2c_sda)
+            .host_reset_n(cuda_host_reset_n), .nmi_n(cuda_nmi_n),
+            .timestamp, .pram_h_we, .pram_h_addr, .pram_h_wdata, .pram_h_rdata,
+            .pram_wr_stb, .storage_ready(cuda_storage_ready), .ps2_key, .ps2_mouse,
+            .i2c_sda_release(sda_release && i2c_sda_release), .i2c_scl(cuda_i2c_scl), .i2c_sda(cuda_i2c_sda)
         );
         dfac2_i2c dfac (
             .clk, .reset(cuda_power_reset || !cuda_enable),
             .scl(cuda_i2c_scl), .sda(cuda_i2c_sda), .sda_release
         );
     end else begin : no_cuda
-        assign {cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n} = 4'b1111;
+        assign {cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n, cuda_nmi_n} = 5'b11111;
+        assign {pram_h_rdata, pram_wr_stb, cuda_storage_ready} = {16'd0, 1'b0, 1'b1};
         assign {cuda_i2c_scl, cuda_i2c_sda} = 2'b11;
     end
 
