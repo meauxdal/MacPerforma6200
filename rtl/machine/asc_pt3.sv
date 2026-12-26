@@ -26,8 +26,13 @@ module asc_pt3 #(
     localparam logic [11:0] HALF = 12'h400;
 
     // ------------------------------------------------------------- pacing
-    logic tick;                         // 22.05 kHz
-    rate_enable #(.CLK_HZ(CLK_HZ), .RATE_HZ(22_050)) sample_rate (
+`ifdef SIM_FAST_SOUND
+    localparam integer SAMPLE_HZ = 22_050 * 16;     // a short startup chime
+`else
+    localparam integer SAMPLE_HZ = 22_050;
+`endif
+    logic tick;
+    rate_enable #(.CLK_HZ(CLK_HZ), .RATE_HZ(SAMPLE_HZ)) sample_rate (
         .clk, .nreset(!reset), .ce(1'b1), .tick);
     logic count_tick;                   // 1.4112 MHz, the free counter
     logic [5:0] counter;

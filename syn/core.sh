@@ -11,11 +11,18 @@ shift || true
 bin=${QUARTUS_BIN:-/c/intelFPGA_lite/17.0/quartus/bin64}
 core=MacPerforma6200
 cd "$root"
-commit=$(git rev-parse --short HEAD)
-until mkdir syn/build/.lock 2>/dev/null; do sleep 5; done
-trap 'rmdir "$root/syn/build/.lock"' EXIT
+# A lock is stale when no Quartus has run beside it for two minutes.
+idle=0
+until mkdir syn/build/.lock 2>/dev/null; do
+    sleep 5
+    if tasklist | grep -qi '^quartus_'; then idle=0; else idle=$((idle + 1)); fi
+    if (( idle > 24 )); then rm -rf syn/build/.lock; idle=0; fi
+done
+echo "core build, pid $$" > syn/build/.lock/owner
+trap 'rm -rf "$root/syn/build/.lock"' EXIT
 # A flow started without the lock still has to finish first.
 while tasklist | grep -qiE 'quartus_(map|fit|asm|sta)'; do sleep 5; done
+commit=$(git rev-parse --short HEAD)
 dir="$root/syn/build/core"
 rm -rf "$dir"
 mkdir -p "$dir/local"
