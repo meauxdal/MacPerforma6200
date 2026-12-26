@@ -654,7 +654,7 @@ assign fetch_source_word = (fetch_count != 3'd0) ? fetch_queue[fetch_head] :
                     {if2_pc, if_rdata, if2_pred, if_srr1, if2_btb, if_fault, if2_way, if2_cnt, if2_itt, if2_itt_idx, if2_fold,
                      if2_cf, if2_cf_kind, if2_cf_bo, if2_cf_bi, if2_cf_bh, if2_cf_tgt};
 
-assign if_req  = ~reset & ~fetch_full;
+assign if_req  = ~reset & ~fetch_full & ~far_q;
 // little-endian mode: an instruction fetch's address munged (XOR 4)
 wire       le_on   = (LE_MODE != 0) & msr[0];
 wire [2:0] le_inst = {le_on, 2'b00};
@@ -918,7 +918,7 @@ logic                btb_wway;          // the way written
 logic [BTB_TAGW-1:0] btb_wtag;          // ... and its tag
 
 logic                btb_meta_itt;      // an indirect branch whose BTB or RAS target once missed
-wire [29:0]          btb_wtgt_data = cf_cand ? br_target[31:2] : redir_pc[31:2];
+wire [29:0]          btb_wtgt_data = cf_cand ? br_target[31:2] : next_pc[31:2];
 assign btb_new_meta = {btb_we, btb_wtag, btb_wcnt,                            // valid, tag, count,
                        ~fold_learn & ex_dec.br_lk,                             // call,
                        ~fold_learn & (br_kind == BR_LR) & ~ex_dec.br_lk,       // ret,
@@ -1068,12 +1068,25 @@ end
 // the address pc_f takes at the end of this cycle; the MMU reads its TLB
 // ahead with the predicted one (a redirect into another page costs a cycle
 // there, which keeps branch resolution away from the TLB's address)
-wire [31:0] pc_next = reset ? reset_pc : redir ? redir_pc : fetch_go ? pred_pc : pc_f;
+// (75 MHz: not behind EX's leaving. A branch that will redirect puts its
+// address here while it still waits in EX: what is fetched meanwhile is on the
+// path it takes, and is thrown away with the rest as it leaves. Every other
+// redirect, whose cause may yet change or whose target is fetched under
+// another MSR or translation, reaches here a cycle later, from registers, and
+// nothing is fetched in between.)
+logic        redir_br, redir_far, far_q;
+logic [31:0] far_pc_q;
+logic [31:0] next_pc;
+always_ff @(posedge clk) begin
+	far_q    <= redir_far & ~reset;
+	far_pc_q <= redir_pc;
+end
+wire [31:0] pc_next = reset ? reset_pc : far_q ? far_pc_q : redir_br ? next_pc : fetch_go ? pred_pc : pc_f;
 // The BTB and ITT read ahead for the predicted next address whenever the
 // fetch asks, not waiting for its grant (behind the MMU's translation of
 // pc_f); a fetch that then waits keeps its rows in registers (pred_hold).
 wire ahead_go = if_req;
-always_ff @(posedge clk) pred_hold <= ahead_go & ~fetch_go & ~redir & ~reset;
+always_ff @(posedge clk) pred_hold <= ahead_go & ~fetch_go & ~redir & ~redir_br & ~reset;
 wire [31:0] pc_ahead = ahead_go ? pred_pc : pc_f;
 logic [1:0][BTB_SET_BITS-1:0] pred_w_idx;
 logic [1:0][11:0] pred_w_ittx;
@@ -2373,7 +2386,7 @@ function automatic logic pass_ok_of(input dec_t d);
 endfunction
 logic ex_pass_ok_q;
 assign ex_pass_ok = ex_pass_ok_q;
-wire [31:0] next_pc   = is_rfi ? {srr0[31:2], 2'b00} : br_taken ? br_target : ex_seq;
+assign next_pc = is_rfi ? {srr0[31:2], 2'b00} : br_taken ? br_target : ex_seq;
 wire [31:0] vec_base  = {{12{msr[MSR_IP]}}, 8'h00, 12'h000};
 assign redir_pc = mem_fault ? (vec_base | (mem_irq ? (irq_in ? 32'h500 : 32'h900) :
                                                          (mu_falign ? 32'h600 : 32'h300))) :
@@ -2443,6 +2456,14 @@ always_ff @(posedge clk)
 wire        pc_miss   = br_taken ? tgt_miss : (~ex_fold & seq_miss);
 assign redir    = mem_fault |
                   (ex_leave & (ex_exc | (ex_last & (is_rfi | is_mtmsr | is_xlate | pc_miss))));
+assign redir_far = mem_fault | (ex_leave & (ex_exc | (ex_last & (is_rfi | is_mtmsr | is_xlate))));
+// (a queued FP operation may yet write the CR1 the branch tests)
+assign redir_br  = ex_valid & ex_last & pc_miss & ~(is_rfi | is_mtmsr | is_xlate) & (ex_order_ready | ~cq_rc_pend);
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & redir & ~redir_far & (~redir_br | (next_pc != redir_pc)))
+		$fatal(1, "a branch's redirect did not reach the fetch");
+/* synthesis translate_on */
 assign btb_rd_redir = ex_valid & ex_last & (is_rfi | is_mtmsr | is_xlate | pc_miss);
 
 // Teach the branch target buffer: a taken branch is entered or strengthened,
