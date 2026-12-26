@@ -9,7 +9,7 @@ module primetime #(
     input logic bus_valid, bus_we,
     input logic [31:0] bus_addr, bus_wdata,
     input logic [3:0] bus_be,
-    output logic selected, ready, error,
+    output logic selected, ready,
     output logic [31:0] rdata,
     input logic [7:0] pa_in, pb_in,
     input logic ca1, ca2, cb1, cb2,
@@ -48,32 +48,23 @@ module primetime #(
     wire sel2 = window && bus_addr[17:13] == 1;
     assign selected = sel1 || sel2;
     wire [3:0] regnum = bus_addr[12:9];
-    wire unsupported = regnum == 4 || regnum == 5 || regnum == 6 ||
-                       regnum == 7 || regnum == 9 || regnum == 10;
+    // The highest byte written counts, whatever the width. A read gets the
+    // register on all four lanes. Registers VIA2 lacks read zero.
     always @* begin
-        error = sel2 && unsupported;
-        case (bus_be)
-            4'h8: din = bus_wdata[31:24];
-            4'h4: din = bus_wdata[23:16];
-            4'h2: din = bus_wdata[15:8];
-            4'h1: din = bus_wdata[7:0];
-            default: begin
-                din = 0;
-                // The PPC ROM polls VIA1 IFR with a word read. The VIA
-                // register value is replicated on all lanes of one beat.
-                error = selected && !(sel1 && !bus_we && bus_be == 4'hf);
-            end
-        endcase
+        if (bus_be[3]) din = bus_wdata[31:24];
+        else if (bus_be[2]) din = bus_wdata[23:16];
+        else if (bus_be[1]) din = bus_wdata[15:8];
+        else din = bus_wdata[7:0];
     end
 
     // The donor registers its read data on the strobe edge. Return it
     // during the following cycle, before another E edge can occur.
     logic response;
-    wire strobe = sel1 && !error && falling;
+    wire strobe = sel1 && falling;
     wire via_write = strobe && bus_we;
     wire via_read = strobe && !bus_we;
     always_ff @(posedge clk) response <= strobe;
-    assign ready = sel2 || (sel1 && (response || error));
+    assign ready = sel2 || (sel1 && response);
     assign rdata = {4{sel2 ? pseudo_data : dout}};
 
     // VIA2 is a pseudo-VIA, independent of E. Model the port, button and
@@ -84,7 +75,7 @@ module primetime #(
                           (slots_n & 8'h79) != 8'h79, scsi_drq};
     wire [6:0] flags = pending | {1'b0, |latched, 5'b0};
     assign irq2 = |(flags & enables);
-    wire write2 = sel2 && bus_we && !error;
+    wire write2 = sel2 && bus_we;
     wire [6:0] clear = write2 && regnum == 13 ? din[6:0] : 7'd0;
     wire [7:0] clear_buttons = write2 && regnum == 8 ? din : 8'd0;
     always_ff @(posedge clk) begin

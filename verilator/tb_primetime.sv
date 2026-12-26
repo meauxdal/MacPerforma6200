@@ -5,7 +5,7 @@ module tb_primetime;
     logic [3:0] bus_be = 0;
     logic [7:0] pa_in = 8'h96, pb_in = 8'h08;
     logic ca1 = 1, ca2 = 1, cb1 = 1, cb2 = 1;
-    wire selected, ready, error, irq;
+    wire selected, ready, irq;
     wire [31:0] rdata;
     wire [7:0] pa_out, pb_out;
     logic cuda_enable = 0, cuda_power_reset = 1;
@@ -32,7 +32,7 @@ module tb_primetime;
             if (dut.via_write) writes <= writes + 1;
             if (dut.via_read) reads <= reads + 1;
             if (selected && !ready) waits <= waits + 1;
-            if ((dut.via_write || dut.via_read) && (!bus_valid || !selected || error))
+            if ((dut.via_write || dut.via_read) && (!bus_valid || !selected))
                 $fatal(1, "unexpected VIA strobe at %h", bus_addr);
         end
     end
@@ -51,7 +51,7 @@ module tb_primetime;
             bus_valid = 1;
             @(posedge clk);
             while (ready !== 1) @(posedge clk);
-            if (selected !== 1 || error !== invalid)
+            if (selected !== 1)
                 $fatal(1, "bad response at %h be=%h", addr, be);
             if (!invalid && !wr && rdata !== data)
                 $fatal(1, "read %h got %h expected %h", addr, rdata, data);
@@ -90,8 +90,6 @@ module tb_primetime;
         access(32'h50040200, 0, 1, 32'ha5a5a5a5, 0);
         access(32'h50f00200, 1, 1, 32'h1122335a, 0);
         access(32'h50001e00, 0, 4, 32'h5a5a5a5a, 0);
-        access(32'h50001e00, 1, 3, 32'hffffffff, 1);
-        access(32'h50001e00, 0, 0, 0, 1);
         access(32'h50001e00, 0, 8, 32'h5a5a5a5a, 0);
 
         // T1 expires masked. Enable its pending interrupt, then clear IFR6.
@@ -119,7 +117,7 @@ module tb_primetime;
         access(32'h50f03a00, 0, 8, 32'h90909090, 0);
         access(32'h50f03c00, 1, 8, 32'h10000000, 0);
         if (irq2 !== 0) $fatal(1, "pseudo-VIA interrupt masking");
-        access(32'h50f02800, 0, 8, 0, 1);
+        access(32'h50f02800, 0, 8, 0, 0);          // not in VIA2: zero
         bus_addr = 32'h50f04000;
         bus_valid = 1;
         @(posedge clk);

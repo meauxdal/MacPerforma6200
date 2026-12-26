@@ -120,7 +120,7 @@ module perf6200 #(
     assign vram_addr = bus_addr[19:2];
 
     // ----------------------------------------------------------- PrimeTime
-    logic via_selected, via_ready, via_error, via_irq, via2_irq, nmi_n;
+    logic via_selected, via_ready, via_irq, via2_irq, nmi_n;
     logic [31:0] via_rdata;
     logic io_selected, io_ready, sound_irq, scc_irq;
     logic [31:0] io_rdata;
@@ -135,7 +135,7 @@ module perf6200 #(
 
     primetime #(.CLK_HZ(CLK_HZ), .WITH_CUDA(1), .ROM_FILE(CUDA_ROM), .HOST_STORAGE(HOST_STORAGE)) io (
         .clk, .reset, .bus_valid, .bus_we, .bus_addr, .bus_be, .bus_wdata,
-        .selected(via_selected), .ready(via_ready), .error(via_error), .rdata(via_rdata),
+        .selected(via_selected), .ready(via_ready), .rdata(via_rdata),
         .pa_in(8'h80), .pb_in(8'h08), .ca1(tick60), .ca2(1'b1), .cb1(1'b1), .cb2(1'b1),
         .pa_out(via1_pa), .pb_out(), .cuda_enable(1'b1), .cuda_power_reset(power_reset),
         .cuda_treq(), .cuda_cb1(), .cuda_cb2(), .cuda_host_reset_n, .cuda_nmi_n(nmi_n),
@@ -163,7 +163,7 @@ module perf6200 #(
         waited <= !bus_valid || claimed || waited[2] ? 3'd0 : waited + 3'd1;
     assign bus_ready = (via_selected && via_ready) || (io_selected && io_ready) ||
                        (ext_selected && ext_ready) || waited[2];
-    assign bus_error = (via_selected && via_error) || (ext_selected && ext_error);
+    assign bus_error = ext_selected && ext_error;
     assign bus_rdata = (via_rdata & {32{via_selected}}) | (io_rdata & {32{io_selected}}) |
                        (ext_rdata & {32{ext_selected}});
 endmodule

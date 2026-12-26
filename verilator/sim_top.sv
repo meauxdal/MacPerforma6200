@@ -69,8 +69,8 @@ module sim_top (
     wire [3:0] bus_be = dut.bus_be;
     // Capella's own registers and the bus errors are logged with the bus.
     wire local_done = dut.board.bridge.state == 3'd1 &&
-        (dut.board.bridge.is_reg || dut.board.bridge.is_id || dut.board.bridge.is_err) &&
-        !dut.board.bridge.is_io;
+        (dut.board.bridge.is_err ||
+         ((dut.board.bridge.is_reg || dut.board.bridge.is_id) && !dut.board.bridge.is_io));
     logic local_q;
     always_ff @(posedge clk) local_q <= local_done;
     wire bus_done = bus_valid && dut.board.bus_ready;

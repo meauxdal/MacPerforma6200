@@ -23,6 +23,8 @@ def norm(path):
         if len(p) < 6 or p[2] not in "RW":
             continue
         when, pc, rw, addr, data, mask = p[:6]
+        if int(addr, 16) < 0x40000000:
+            continue                        # RAM probes, not in MAME's trace
         addr, tail = int(addr, 16), " " + " ".join(p[6:]) if len(p) > 6 else ""
         if len(mask) == 16:
             hi, lo = mask[:8], mask[8:]
