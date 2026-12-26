@@ -49,7 +49,8 @@ module DSPPC603_mem_unit
 	input  logic        sext,        // load: sign-extend a halfword
 	input  logic        brev,        // byte-reversed
 	input  logic        ljust,       // string: bytes at the top of the register
-	input  logic [63:0] wdata,       // value to store (low word unless 8 bytes)
+	input  logic [63:0] wdata,       // value to store, 8 bytes
+	input  logic [31:0] wdata_w,     // ... fewer
 	input  logic        conv,        // ... a double to store as a single (stfs)
 	input  logic [31:0] wconv,       // ... that single (converted by the caller)
 	output logic        req_ready,
@@ -162,12 +163,12 @@ wire bus_touch = ((saved ? c.kind : kind) != CK_WORD);
 // second. stfs's single comes converted by the caller; it is word-aligned.
 logic [31:0] st_bytes;
 always_comb begin
-	if (brev)                    st_bytes = (nbytes[2:0] == 3'd4) ? {wdata[7:0], wdata[15:8], wdata[23:16], wdata[31:24]}
-	                                                             : {wdata[7:0], wdata[15:8], 16'd0};
-	else if (ljust)              st_bytes = wdata[31:0];
-	else if (nbytes[2:0] == 3'd1) st_bytes = {wdata[7:0], 24'd0};
-	else if (nbytes[2:0] == 3'd2) st_bytes = {wdata[15:0], 16'd0};
-	else                         st_bytes = wdata[31:0];
+	if (brev)                    st_bytes = (nbytes[2:0] == 3'd4) ? {wdata_w[7:0], wdata_w[15:8], wdata_w[23:16], wdata_w[31:24]}
+	                                                             : {wdata_w[7:0], wdata_w[15:8], 16'd0};
+	else if (ljust)              st_bytes = wdata_w;
+	else if (nbytes[2:0] == 3'd1) st_bytes = {wdata_w[7:0], 24'd0};
+	else if (nbytes[2:0] == 3'd2) st_bytes = {wdata_w[15:0], 16'd0};
+	else                         st_bytes = wdata_w;
 end
 wire [63:0] st_window = conv ? {wconv, 32'd0} : nbytes[3] ? wdata : ({st_bytes, 32'd0} >> {addr[1:0], 3'b000});
 

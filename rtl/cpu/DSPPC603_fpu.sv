@@ -954,7 +954,7 @@ always_comb begin : round_pack
 			carry   = snorm[24];
 			e_res   = (den_q ? (-14'sd126 - $signed({9'd0, tc_q})) : top_q) + $signed({13'd0, carry});
 			frac    = {carry ? 23'd0 : snorm[22:0], 29'd0};
-			is_zero = (kr[24:0] == 25'd0);
+			is_zero = ~up & (k_q[24:0] == 25'd0);     // (as kr, without waiting for it)
 			ovf     = ~den_q & (e_res > 14'sd127);
 			if (ovf & r_c.en[B_OE]) e_res = e_res - 14'sd192;
 			b14     = e_res + 14'sd1023;
@@ -965,7 +965,7 @@ always_comb begin : round_pack
 			// double-precision denormal: held as it is
 			frac    = kr[51:0];
 			bexp    = {10'd0, kr[52]};
-			is_zero = (kr[52:0] == 53'd0);
+			is_zero = ~up & (k_q[52:0] == 53'd0);
 			rnd_den = ~kr[52];
 		end
 		else begin
