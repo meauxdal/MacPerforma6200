@@ -13,12 +13,13 @@ tests. Add the path to a local 077D.26F1 ROM for the fast VIA checkpoint.
 Append `--through-delay` for the [longer handshake test](docs/rom.md).
 Use `--cuda-checkpoint /path/to/cuda341s0788.bin` after the 6200 ROM path
 to run the same startup with Cuda and check the first VIA1 shift.
+Use `--cuda-sync` with both ROMs to check both startup shifts.
 The [donor CPU regression](docs/cpu.md) runs separately.
 
 ## Next milestone
 
-Route VIA interrupts through Capella and continue through the Cuda startup
-exchange. See the [motherboard plan](docs/board.md) for donors.
+Connect Cuda's I²C bus and verify responses to the startup commands.
+See the [motherboard plan](docs/board.md) for donors.
 
 ## Design decisions
 

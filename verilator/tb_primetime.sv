@@ -93,6 +93,7 @@ module tb_primetime;
         if (irq !== 0) $fatal(1, "masked IRQ");
         access(32'h50f01c00, 1, 8, 32'hc0000000, 0);
         if (irq !== 1) $fatal(1, "missing T1 IRQ");
+        access(32'h50f01a00, 0, 15, 32'hc0c0c0c0, 0);
         access(32'h50f01a00, 1, 8, 32'h40000000, 0);
         if (irq !== 0) $fatal(1, "T1 IRQ not cleared");
         access(32'h50f03e00, 0, 8, 32'hffffffff, 0);

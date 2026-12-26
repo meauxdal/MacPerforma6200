@@ -49,7 +49,8 @@ struct Run {
     }
 };
 
-static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool cuda) {
+static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool cuda,
+                    bool cuda_sync = false, bool irq_test = false) {
     Vreset_top t;
     Run r;
     Words ram(8u << 18);
@@ -62,6 +63,8 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
     bool cuda_treq_read = false, cuda_sr_finished = false, cuda_ifr_set = false;
     bool cuda_ifr_read = false;
     unsigned cuda_edges = 0, cuda_byte = 0;
+    bool first_shift = false, second_tack = false, second_treq = false, saw_irq = false;
+    bool irq_level_read = false, irq_pending_read = false;
     const bool long_run = through_delay || cuda;
     t.cuda_enable = cuda;
     t.cuda_power_reset = 1;
@@ -117,7 +120,7 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
                 t.bus_rdata = t.via_rdata;
                 t.bus_error = t.via_error;
                 if (!t.bus_ready) ++via_wait;
-                else if (!via_probe) {
+                else if (!via_probe && !irq_test) {
                     via_probe = via_store && !overlay && via_wait && addr == 0x50f01e00 &&
                                 t.bus_we && t.bus_be == 8 && (t.bus_wdata >> 24) == 0x20 &&
                                 !t.via_error && t.via_pa == 0x20;
@@ -141,6 +144,15 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
                         if (addr == 0x50f01a00 && !t.bus_we && cuda_ifr_set &&
                             (t.bus_rdata & 0x04000000)) cuda_ifr_read = true;
                     }
+                    if (cuda_sync && first_shift && !second_tack && addr == 0x50f00000 &&
+                        t.bus_we && t.bus_be == 8 && (t.bus_wdata >> 24) == 0xf0) {
+                        second_tack = true;
+                        cuda_edges = cuda_byte = 0;
+                        cuda_sr_finished = cuda_ifr_set = cuda_ifr_read = false;
+                        r.log(c, "%s", "Cuda host F0");
+                    }
+                    if (second_tack && !t.bus_we && addr == 0x50f01a00 && t.bus_be == 15 &&
+                        cuda_ifr_set && (t.bus_rdata & 0x04000000)) cuda_ifr_read = true;
                     if (delay_done && !tack && addr == 0x50f00000 && t.bus_we &&
                         t.bus_be == 8 && (t.bus_wdata >> 24) == 0xe8) {
                         tack = true;
@@ -156,6 +168,10 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
                         }
                     }
                 }
+            }
+            else if (t.irq_selected) {
+                t.bus_ready = 1;
+                t.bus_rdata = t.irq_rdata;
             }
             else if (t.bus_rom) t.bus_rdata = rom[index & (rom_words - 1)];
             else if (t.bus_ram) t.bus_rdata = ram.at(index);
@@ -184,7 +200,11 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
         const bool sr_active = t.via_sr_active;
         const bool sr_irq = t.via_sr_irq;
         t.clk = 1; t.eval();
-        if (cuda && tack && !cuda_ifr_set) {
+        if (second_tack && !treq && t.cuda_treq) {
+            second_treq = true;
+            r.log(c, "%s", "Cuda TREQ rose");
+        }
+        if (cuda && tack && !cuda_ifr_set && (!first_shift || second_tack)) {
             if (treq && !t.cuda_treq && !cuda_treq_fell) {
                 cuda_treq_fell = true;
                 r.log(c, "%s", "Cuda TREQ fell");
@@ -215,8 +235,11 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
         if (overlay != t.overlay) r.log(c, "overlay=%u", unsigned(t.overlay));
         if (t.exception) {
             r.log(c, "exception SRR0=%08x SRR1=%08x MSR=%08x", t.srr0, t.srr1, t.msr);
-            r.stop = "exception";
-            break;
+            if (!irq_test || saw_irq || !t.ext_irq || !(t.srr1 & 0x8000)) {
+                r.stop = "unexpected exception";
+                break;
+            }
+            saw_irq = true;
         }
         if (t.fault) {
             r.log(c, "fault addr=%08x we=%u be=%x line=%u", t.mem_addr << 2,
@@ -236,7 +259,7 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
         // The real reset vector branches over one word. Check the first
         // four retired instructions independently against image offsets.
         const unsigned offset = r.retired + (!synthetic && r.retired != 0);
-        if ((synthetic || r.retired < 4) &&
+        if (!irq_test && (synthetic || r.retired < 4) &&
             (t.trace_pc != reset_pc + offset * 4 || t.trace_insn != rom.at(reset_word + offset))) {
             r.stop = "unexpected retirement";
             break;
@@ -253,6 +276,16 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
             r.stop = "RAM readback";
             break;
         }
+        if (irq_test && t.trace_pc == 0xfff00510) {
+            r.stop = "PPC external interrupt vector";
+            r.ok = saw_irq && irq_level_read && irq_pending_read && !t.ext_irq && t.trace_reg_we &&
+                   t.trace_reg_idx == 8 && t.trace_reg_val == 0;
+            break;
+        }
+        if (irq_test && t.trace_pc == 0xfff00504)
+            irq_level_read = t.trace_reg_we && t.trace_reg_idx == 6 && t.trace_reg_val == 6;
+        if (irq_test && t.trace_pc == 0xfff00508)
+            irq_pending_read = t.trace_reg_we && t.trace_reg_idx == 7 && t.trace_reg_val == 1;
         if (!synthetic && !long_run && t.trace_pc == 0x40304e98) {
             r.stop = "VIA initialization";
             r.ok = via2_probe && delay_reads == 1 && t.trace_reg_we &&
@@ -265,10 +298,18 @@ static Run simulate(const Words &rom, bool synthetic, bool through_delay, bool c
                    t.trace_reg_idx == 5 && t.trace_reg_val == 0xe8;
             break;
         }
-        if (cuda && cuda_ifr_read && t.trace_pc == 0x403049b4) {
-            r.stop = "Cuda TREQ low and VIA1 shift complete";
-            r.ok = via2_probe && delay_done && cuda_treq_read && t.trace_reg_we &&
-                   t.trace_reg_idx == 5 && (t.trace_reg_val & 0x04);
+        if (cuda && !first_shift && cuda_ifr_read && t.trace_pc == 0x403049b4) {
+            first_shift = via2_probe && delay_done && cuda_treq_read && t.trace_reg_we &&
+                          t.trace_reg_idx == 5 && (t.trace_reg_val & 0x04);
+            if (!cuda_sync || !first_shift) {
+                r.stop = "Cuda TREQ low and VIA1 shift complete";
+                r.ok = first_shift;
+                break;
+            }
+        }
+        if (cuda_sync && t.trace_pc == 0x40304a30) {
+            r.stop = "Cuda startup synchronization returned success";
+            r.ok = first_shift && second_treq && cuda_sr_finished && cuda_ifr_read;
             break;
         }
         if (r.retired >= (long_run ? 180000u : 1024u)) {
@@ -284,7 +325,8 @@ int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
     const bool synthetic = argc == 1;
     const bool through_delay = argc == 3 && std::string(argv[2]) == "--through-delay";
-    const bool cuda = argc == 3 && std::string(argv[2]) == "--cuda-checkpoint";
+    const bool cuda_sync = argc == 3 && std::string(argv[2]) == "--cuda-sync";
+    const bool cuda = cuda_sync || (argc == 3 && std::string(argv[2]) == "--cuda-checkpoint");
     Words rom(rom_words);
     if (synthetic) {
         if (!diagnostics_test()) {
@@ -312,8 +354,8 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < bytes.size(); ++i)
             rom[i / 4] = (rom[i / 4] << 8) | bytes[i];
     }
-    const Run a = simulate(rom, synthetic, through_delay, cuda);
-    const Run b = simulate(rom, synthetic, through_delay, cuda);
+    const Run a = simulate(rom, synthetic, through_delay, cuda, cuda_sync);
+    const Run b = simulate(rom, synthetic, through_delay, cuda, cuda_sync);
     bool same = a.events == b.events && a.stop == b.stop && a.retired == b.retired;
     for (size_t i = 0; i < a.events.size(); ++i)
         if (i < 16 || i + 64 >= a.events.size() ||
@@ -325,5 +367,24 @@ int main(int argc, char **argv) {
             std::puts(a.events[i].c_str());
     std::printf("%s stop=%s retired=%u repeat=%s\n", synthetic ? "synthetic" : "firmware",
                 a.stop.c_str(), a.retired, same ? "identical" : "different");
-    return same && a.ok && b.ok ? 0 : 1;
+    if (!same || !a.ok || !b.ok) return 1;
+    if (synthetic) {
+        const uint32_t irq_program[] = {
+            0x3c8050f0, 0x38a000c0, 0x98a41c00, // enable VIA1 T1 interrupt
+            0x38a00002, 0x98a40800, 0x38a00000, 0x98a40a00, // start T1
+            0x7c6000a6, 0x60638000, 0x7c600124, 0x4c00012c, // set MSR[EE]
+            0x48000000
+        };
+        const uint32_t handler[] = {
+            0x3c805300, 0x88c40027, 0x88e4001f, // read inverted IPL and pending
+            0x98a4001f, 0x8904001f, 0x48000000  // acknowledge and read pending back
+        };
+        std::copy(std::begin(irq_program), std::end(irq_program), rom.begin() + reset_word);
+        std::copy(std::begin(handler), std::end(handler), rom.begin() + reset_word + 0x100);
+        const Run irq = simulate(rom, false, false, false, false, true);
+        for (const auto &event : irq.events) std::puts(event.c_str());
+        std::printf("VIA1 IRQ %s: %s\n", irq.ok ? "PASS" : "FAIL", irq.stop.c_str());
+        if (!irq.ok) return 1;
+    }
+    return 0;
 }

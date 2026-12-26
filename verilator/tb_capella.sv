@@ -12,6 +12,9 @@ module tb_capella;
     logic [31:0] bus_addr, bus_wdata, bus_rdata;
     logic [3:0] bus_be;
     logic bus_error = 0, bus_ready;
+    logic [2:0] ipl = 0;
+    wire ext_irq, irq_selected;
+    wire [31:0] irq_rdata;
     capella dut (.*);
 
     logic [7:0] ram [0:255];
@@ -26,6 +29,8 @@ module tb_capella;
         else if (bus_ram)
             bus_rdata = {ram[bus_addr[7:0]], ram[bus_addr[7:0]+1],
                          ram[bus_addr[7:0]+2], ram[bus_addr[7:0]+3]};
+        else if (irq_selected)
+            bus_rdata = irq_rdata;
         else
             bus_rdata = fifo;
     end
@@ -187,6 +192,24 @@ module tb_capella;
             $fatal(1, "side effects or idle state");
         $display("PASS: %0d beats, %0d stalled cycles, %0d FIFO push, %0d pop",
                  beats,stalls,pushes,pops);
+        transfer(32'h53000024,0,0,0,1,7);
+        ipl = 1;
+        transfer(32'h53000024,0,0,0,1,6);
+        transfer(32'h5300001c,0,0,0,1,1);
+        transfer(32'h5300001c,0,1,0,8,0);
+        if (!ext_irq) $fatal(1, "wrong lane acknowledged IRQ");
+        transfer(32'h5300001c,0,1,0,1,0);
+        if (ext_irq) $fatal(1, "acknowledge failed with level still high");
+        ipl = 2;
+        transfer(32'h53000024,0,0,0,1,5);
+        if (!ext_irq) $fatal(1, "priority change failed to interrupt");
+        transfer(32'h5300001c,0,1,0,1,0);
+        ipl = 0;
+        transfer(32'h53000024,0,0,0,1,7);
+        if (!ext_irq) $fatal(1, "drop to zero failed to interrupt");
+        transfer(32'h53000000,0,1,0,15,0);
+        if (ext_irq) $fatal(1, "Capella reset register failed to clear IRQ");
+        $display("Capella IRQ PASS: pending, inverted IPL, byte lane, acknowledge and reset");
         $finish;
     end
 endmodule

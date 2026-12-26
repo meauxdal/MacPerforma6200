@@ -13,6 +13,7 @@ bash verilator/reset.sh
 bash verilator/reset.sh "/path/to/6200.ROM"
 bash verilator/reset.sh "/path/to/6200.ROM" --through-delay
 bash verilator/reset.sh "/path/to/6200.ROM" --cuda-checkpoint "/path/to/cuda341s0788.bin"
+bash verilator/reset.sh "/path/to/6200.ROM" --cuda-sync "/path/to/cuda341s0788.bin"
 ```
 
 The first command tests both bus interfaces and a synthetic PPC program.
@@ -36,6 +37,11 @@ are compared within a 180-second wall limit. Its trace is
 commit as the VIA and is taken from a sibling `MacLC475_MiSTer` checkout
 on first use. The runner validates the user-supplied Cuda binary and writes
 its byte-per-line hex file in the simulation cache.
+
+`--cuda-sync` checks the first shift before continuing through the
+host's `F0` port-B write, TREQ returning high, a second byte, and the ROM
+returning success from its synchronization routine. Its trace is
+`~/.cache/mac6200/reset/cuda-sync.log`.
 
 | Cuda firmware field | Reference value |
 |---|---|
@@ -75,6 +81,11 @@ selects 341S0060 (2.40) for that device.
   Two cold resets matched at 177,276 retired instructions. The run
   took 164 seconds locally, including the build and legacy bench checks
   that run before the firmware.
+* After the ROM wrote `F0`, TREQ rose and a second eight-edge shift
+  delivered `FF`. The ROM saw IFR2 in its word read at `40304A00`
+  and returned from synchronization at `40304A30`. Both cold resets
+  reached 177,938 retired instructions. The runner took 178 seconds
+  with the build and the legacy bench checks.
 
 ### Simulation assumptions
 

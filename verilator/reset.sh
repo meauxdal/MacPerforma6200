@@ -3,8 +3,8 @@
 set -euo pipefail
 cd_root=$(cd "$(dirname "$0")/.." && pwd)
 if ! { (( $# <= 1 )) || [[ $# == 2 && $2 == --through-delay ]] ||
-       [[ $# == 3 && $2 == --cuda-checkpoint ]]; }; then
-    echo "Usage: bash reset.sh [6200.rom [--through-delay | --cuda-checkpoint cuda341s0788.bin]]" >&2
+       [[ $# == 3 && ( $2 == --cuda-checkpoint || $2 == --cuda-sync ) ]]; }; then
+    echo "Usage: bash reset.sh [6200.rom [--through-delay | {--cuda-checkpoint|--cuda-sync} cuda341s0788.bin]]" >&2
     exit 2
 fi
 if (( $# )); then
@@ -75,6 +75,7 @@ if (( $# )); then
     mode=()
     if (( $# == 2 )); then trace="$out/handshake.log"; limit=90s; mode=("$2"); fi
     if (( $# == 3 )); then trace="$out/cuda.log"; limit=180s; mode=("$2"); fi
+    if (( $# == 3 )) && [[ $2 == --cuda-sync ]]; then trace="$out/cuda-sync.log"; fi
     echo "Saving firmware trace in $trace"
     rc=0
     timeout -k 5s "$limit" "$obj/Vreset_top" "$rom" "${mode[@]}" > "$trace" || rc=$?

@@ -7,6 +7,8 @@ module reset_top (
     output logic [31:0] bus_addr, bus_wdata,
     output logic [3:0] bus_be,
     output logic fault, overlay,
+    output logic ext_irq, irq_selected,
+    output logic [31:0] irq_rdata,
     output logic via_selected, via_ready, via_error,
     output logic [31:0] via_rdata,
     output logic [7:0] via_pa,
@@ -25,12 +27,14 @@ module reset_top (
     output logic [31:0] srr0, srr1, msr
 );
     logic mem_req, mem_ack;
+    logic via_irq, via_irq2;
+    wire [2:0] ipl = via_irq2 ? 3'd2 : via_irq ? 3'd1 : 3'd0;
     logic [255:0] mem_wdata, mem_rdata;
     // The PPC and bridge have already sampled reset before Cuda warmup.
     wire host_clk = clk && !cuda_warming;
 
     DSPPC603 cpu (
-        .clk(host_clk), .reset, .reset_pc(32'hfff00100), .ext_irq(1'b0), .tb_tick,
+        .clk(host_clk), .reset, .reset_pc(32'hfff00100), .ext_irq, .tb_tick,
         .mem_req, .mem_we, .mem_line, .mem_addr, .mem_be, .mem_wdata,
         .mem_ack, .mem_rdata,
         .snoop_req(1'b0), .snoop_we(1'b0), .snoop_addr('0), .snoop_ack(),
@@ -61,17 +65,18 @@ module reset_top (
         .selected(via_selected), .ready(via_ready), .error(via_error), .rdata(via_rdata),
         .pa_in(8'h80), .pb_in(8'h08), .ca1(1'b1), .ca2(1'b1), .cb1(1'b1), .cb2(1'b1),
         .pa_out(via_pa), .pb_out(), .cuda_enable, .cuda_power_reset,
-        .cuda_treq, .cuda_cb1, .cuda_cb2, .cuda_host_reset_n, .irq(),
+        .cuda_treq, .cuda_cb1, .cuda_cb2, .cuda_host_reset_n, .irq(via_irq),
         .slots_n(8'hff), .buttons(8'h00), .scsi_irq(1'b0), .scsi_drq(1'b0),
-        .sound_irq(1'b0), .irq2()
+        .sound_irq(1'b0), .irq2(via_irq2)
     );
 
     capella bridge (
         .clk(host_clk), .reset, .mem_req, .mem_we, .mem_line, .mem_addr, .mem_be,
         .mem_wdata, .mem_ack, .mem_rdata, .fault, .overlay,
+        .ipl, .ext_irq, .irq_selected, .irq_rdata,
         .bus_valid, .bus_we, .bus_addr, .bus_be, .bus_wdata, .bus_rom, .bus_ram,
-        .bus_line, .bus_ready(via_selected ? via_ready : bus_ready),
-        .bus_rdata(via_selected ? via_rdata : bus_rdata),
-        .bus_error(via_selected ? via_error : bus_error)
+        .bus_line, .bus_ready(irq_selected || (via_selected ? via_ready : bus_ready)),
+        .bus_rdata(irq_selected ? irq_rdata : via_selected ? via_rdata : bus_rdata),
+        .bus_error(!irq_selected && (via_selected ? via_error : bus_error))
     );
 endmodule

@@ -50,7 +50,12 @@ module primetime #(
             4'h4: din = bus_wdata[23:16];
             4'h2: din = bus_wdata[15:8];
             4'h1: din = bus_wdata[7:0];
-            default: begin din = 0; error = selected; end
+            default: begin
+                din = 0;
+                // The PPC ROM polls VIA1 IFR with a word read. The VIA
+                // register value is replicated on all lanes of one beat.
+                error = selected && !(sel1 && !bus_we && bus_be == 4'hf);
+            end
         endcase
     end
 

@@ -10,6 +10,9 @@ module capella (
     output logic         mem_ack,
     output logic [255:0] mem_rdata,
     output logic         fault, overlay,
+    input  logic [2:0]   ipl,
+    output logic         ext_irq, irq_selected,
+    output logic [31:0]  irq_rdata,
 
     output logic         bus_valid, bus_we, bus_line,
     output logic [31:0]  bus_addr,
@@ -33,6 +36,28 @@ module capella (
     assign bus_addr = {base, word_index, 2'b00};
     assign bus_wdata = data[255:224];
     assign mem_rdata = data;
+
+    logic [2:0] previous_ipl;
+    wire [31:0] register_slot = {bus_addr[31:3], 3'b000};
+    wire irq_ack_slot = register_slot == 32'h53000018;
+    wire ipl_slot = register_slot == 32'h53000020;
+    wire write_beat = bus_valid && bus_ready && !bus_error && bus_we;
+    wire clear_irq = write_beat && irq_ack_slot && bus_addr[2] && bus_be[0];
+    wire reset_irq = write_beat && register_slot == 32'h53000000;
+    assign irq_selected = bus_valid && (irq_ack_slot || ipl_slot);
+    assign irq_rdata = bus_addr[2] ? {29'd0, ipl_slot ? ~ipl : {2'b0, ext_irq}} : 32'd0;
+
+    // The PPC sees a latched interrupt on every 68k IPL change, including
+    // a drop to zero. A new change survives a simultaneous acknowledge.
+    always_ff @(posedge clk) begin
+        previous_ipl <= ipl;
+        if (reset || reset_irq)
+            ext_irq <= 1'b0;
+        else if (ipl != previous_ipl)
+            ext_irq <= 1'b1;
+        else if (clear_irq)
+            ext_irq <= 1'b0;
+    end
 
     always_ff @(posedge clk) begin
         mem_ack <= 1'b0;

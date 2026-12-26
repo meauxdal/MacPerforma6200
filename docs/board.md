@@ -12,8 +12,10 @@ Keep **75 MHz** as the FPGA timing target. For comparison, MAME derives a 37.427
 
 [PrimeTime RTL](../rtl/machine/primetime.sv) decodes byte accesses in
 `50000000–50001FFF` and `50002000–50003FFF`, mirrored across bits 23–18.
-Bits 12–9 select the register. Multi-byte requests fail without issuing a
-strobe. The [VIA1 donor](https://github.com/meauxdal/MacLC475_MiSTer/blob/874381825054336cb5a2948c8ffce90cdebc2c3c/rtl/via6522.sv)
+Bits 12–9 select the register. VIA1 accepts a full word read with one
+strobe and replicates the register byte across the four lanes. The
+Performa ROM uses this form to poll IFR. Other multi-byte requests fail
+without issuing a strobe. The [VIA1 donor](https://github.com/meauxdal/MacLC475_MiSTer/blob/874381825054336cb5a2948c8ffce90cdebc2c3c/rtl/via6522.sv)
 is Gideon Zweijtzer's GPL 3.0 implementation. The simulation runner checks
 its Git blob ID and keeps the file outside this repository. A fractional
 enable produces a 783.36 kHz E clock at 75 MHz. The falling edge samples
@@ -23,8 +25,7 @@ The second window follows the [Quadra pseudo-VIA register layout](https://github
 and [PrimeTime wiring](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/iosb.cpp).
 It responds independently of E. The bench checks the volume-down reset
 latch, interrupt enable masks, simultaneous slot and SCSI events, and a
-sound edge concurrent with flag clearing. Exact device timing and IRQ
-delivery to the CPU remain open. The legacy reset modes hold VIA1 inputs
+sound edge concurrent with flag clearing. The legacy reset modes hold VIA1 inputs
 at PA=`80`, PB=`08`, handshake pins high, and VIA2 sources idle.
 
 With Cuda enabled, VIA1 PB3 reads TREQ and PB4/PB5 drive TACK/TIP,
@@ -35,6 +36,15 @@ clock and the donor MCU's fractional clock enable. The reset bench powers
 Cuda independently and waits for it to assert and release host reset before
 starting the PPC. External ADB and I²C devices, persistent storage, and
 runtime system reset and NMI are outside this checkpoint.
+
+The reset bench prioritizes VIA2 at IPL 2 over VIA1 at IPL 1.
+[Capella's interrupt model](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d4e06ffbf1f40/src/mame/apple/capella.cpp)
+latches a PPC interrupt on a change to the 68k IPL, including a return
+to zero. The pending bit is readable and cleared by writing the low
+byte at `5300001F`. The inverted IPL is at `53000027`. A synthetic ROM
+enables the VIA1 T1 interrupt and checks the PPC external interrupt
+vector, IPL readback and Capella acknowledgement. The Cuda startup ROM
+trace checks completion by polling VIA1.
 
 ## Transaction boundary
 
@@ -51,7 +61,7 @@ Paths below are relative to `rtl/` in the local **MacLC475_MiSTer** checkout at 
 | Subsystem | Candidate and gap | First acceptance check |
 | --- | --- | --- |
 | Capella and F108 RAM | New bridge and decode. Apple identifies LC 630 memory logic. LC475 MEMCjr register behavior remains unverified for this board. | Replay ROM bank sizing, check alias boundaries and read back distinct patterns. |
-| PrimeTime III | VIA1 and pseudo-VIA registers integrated. Route interrupts through Capella next. | Mask, trigger, enable and acknowledge timers and VBL. Check simultaneous pending sources and retriggering. |
+| PrimeTime III | VIA1 and pseudo-VIA registers integrated. VIA IRQs reach the PPC through Capella in simulation. | Verify VBL delivery and the system ROM interrupt handler once boot advances. |
 | Cuda and ADB | `cuda/`, `adb_device.sv`. Confirm firmware revision, clock enables, PRAM persistence and I²C support. The donor expects a local firmware file. | Complete a VIA handshake, read RTC, retain a PRAM byte across reset and deliver keyboard and mouse events. |
 | F108 SCSI | `ncr53c96.sv` models controller and targets. Validate PrimeTime III packing and controller timing. | Replay ROM selection and transfer sequences. Check FIFO order, residual count and IRQ clear, then read a known sector. |
 | F108 IDE and serial | Identify an ATA PIO donor. LC475 uses `se30_scc.v` and `se30_scc_chan.v`. Apple specifies an 8 MHz SCC PCLK. | Verify absent disk detection, IDENTIFY, sector byte order, SCC register selection and idle polling. |
