@@ -44,10 +44,15 @@ module io_block #(
 
     // The chips sit on the upper byte of a halfword. A byte write to either
     // half of it reaches them; the highest enabled lane wins.
-    wire upper = bus_be[3] || bus_be[2];
-    wire [7:0] scc_byte  = upper ? bus_wdata[31:24] : bus_wdata[15:8];
-    wire [7:0] swim_byte = bus_be[2] ? bus_wdata[23:16] : bus_be[3] ? bus_wdata[31:24] :
-                           bus_be[0] ? bus_wdata[7:0] : bus_wdata[15:8];
+    // Both are taken a clock before the strobe.
+    logic upper;
+    logic [7:0] scc_byte, swim_byte;
+    always_ff @(posedge clk) if (state == IDLE) begin
+        upper <= bus_be[3] || bus_be[2];
+        scc_byte <= bus_be[3] || bus_be[2] ? bus_wdata[31:24] : bus_wdata[15:8];
+        swim_byte <= bus_be[2] ? bus_wdata[23:16] : bus_be[3] ? bus_wdata[31:24] :
+                     bus_be[0] ? bus_wdata[7:0] : bus_wdata[15:8];
+    end
     wire strobe = state == STROBE;
 
     always_ff @(posedge clk) begin
