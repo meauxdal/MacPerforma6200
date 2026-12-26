@@ -561,7 +561,15 @@ wire mem_mem = mem_load | mem_store;
 wire mem_room_free = ~mo_valid & (~mem_valid | ~mem_mem);
 wire mem_room_pass = ~mo_valid & mem_valid & mem_mem & mu_final & ~mem_resv_set & ~mem_resv_clr;
 wire mem_room = mem_room_free | (mem_room_pass & ex_pass_ok);
-wire ex_regular_done = ~ex_stall & (is_int ? int_resp : is_fpu ? fpu_resp_ex : 1'b1);
+// (the unit's word is from registers, beside the stall and not behind it)
+logic int_unit_done;
+wire ex_unit_done    = is_int ? int_unit_done : is_fpu ? fpu_resp_ex : 1'b1;
+wire ex_regular_done = ~ex_stall & ex_unit_done;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid & ~x_pre & is_int & ((~ex_stall & int_unit_done) != int_resp))
+		$fatal(1, "the integer unit's registered done differs from its response");
+/* synthesis translate_on */
 wire ex_ready  = ~ex_valid | (ex_regular_done & mem_room & ex_order_ready) | completion_push_ex;
 // EX's payload goes into MEM's newer slot (decided before the abort and
 // fault checks; mem_valid follows those), or a queued completion does
@@ -1478,6 +1486,7 @@ DSPPC603_alu completion_alu
 	.mask_imm (32'd0), .mask_rot_imm (32'd0),
 	.result (completion_result),
 	/* verilator lint_off PINCONNECTEMPTY */
+	.rot_raw_o (), .rot_mask_o (), .rot_fill_o (),
 	.sum (), .ca_out (), .ov_out (), .lt (), .gt (), .eq (), .lt_s (), .lt_u (), .zero (), .neg (), .rot_zero (), .rot_imm_zero (), .rot_imm_neg (),
 	.log_o (), .rot_o (), .clz_o (), .exts_o ()
 	/* verilator lint_on PINCONNECTEMPTY */
@@ -1877,15 +1886,25 @@ always_ff @(posedge clk)
 /* synthesis translate_on */
 // sync waits until a posted store (one memory must get) is in memory
 wire ex_sync = exq.sync;
-wire ex_stall_ops = completion_dependency | mo_dep | (mem_load & (fa_ld | fb_ld | fc_ld | ffa_mem | ffb_mem | ffc_mem)) |
-                    (ex_sync & dc_posted) |
-                    (wb_fden & ((ffa_wb & ~ffa_mem) | (ffb_wb & ~ffb_mem) | (ffc_wb & ~ffc_mem)));
+// (whether an operand is the data of a load still in MEM is registered with
+// the forwarding selects: of a load that moved there, or of one that was
+// there, unless it left)
+logic ld_new_q, ld_own_q;
+wire  ld_dep = ld_new_q | (ld_own_q & ~mem_own_left_q);
+wire ex_stall_ops = completion_dependency | mo_dep | ld_dep | (ex_sync & dc_posted) |
+                    (wb_fden & wb_valid & (fq_fa_wb | fq_fb_wb | fq_fc_wb));
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid & (ld_dep != (mem_load & (fa_ld | fb_ld | fc_ld | ffa_mem | ffb_mem | ffc_mem))))
+		$fatal(1, "the registered load dependency differs");
+/* synthesis translate_on */
 
 // ---- integer unit ----------------------------------------------------------
 wire is_int = exq.is_int;
 
 logic        int_resp;
 logic [31:0] int_result;
+logic [31:0] int_rot_raw, int_rot_mask, int_rot_fill;      // int_rot's parts
 logic [31:0] int_log, int_rot, int_clz, int_exts, int_mul_hi, int_mul_lo, int_div_q;
 logic        int_rot_zero;              // (unused since the two-cycle record forms below)
 logic        int_rot_imm_zero, int_rot_imm_neg;
@@ -1918,6 +1937,7 @@ DSPPC603_int_unit int_unit
 	.so_in      (xer[31]),
 	.mask_imm   (ex_mask_i_q),
 	.mask_rot_imm (ex_mask_rot_q),
+	.unit_done  (int_unit_done),
 	.resp_valid (int_resp),
 	.resp_ready (mem_room & ex_order_ready),
 	.result     (int_result),
@@ -1930,6 +1950,9 @@ DSPPC603_int_unit int_unit
 	.cmp_eq     (int_eq),
 	.alu_log    (int_log),
 	.alu_rot    (int_rot),
+	.alu_rot_raw  (int_rot_raw),
+	.alu_rot_mask (int_rot_mask),
+	.alu_rot_fill (int_rot_fill),
 	.alu_clz    (int_clz),
 	.alu_exts   (int_exts),
 	.mul_hi     (int_mul_hi),
@@ -2030,7 +2053,7 @@ always_ff @(posedge clk) begin
 end
 /* synthesis translate_off */
 always_ff @(posedge clk) begin
-	if (~reset & ~fpu_flush_q & fpu_resp & (fo_count == 3'd0) & ~(ex_fpu_req & fpu_req_simple))
+	if (~reset & ~fpu_flush_q & fpu_resp & (fo_count == 3'd0) & ~(ex_valid & is_fpu & fpu_req_simple & (x_pre | ex_fpu_req)))
 		$fatal(1, "the FPU answers with no request outstanding");
 	if (~reset & fpu_take & (fo_count == 3'd4)) $fatal(1, "more FPU requests outstanding than the order FIFO holds");
 	if (~reset & completion_push_ex & completion_push_alu) $fatal(1, "EX's FP operation pushed with an admission from ID");
@@ -2160,7 +2183,7 @@ assign fsys_fpscr = ffb_mem ? fsys_mem_next : ffb_wb ? fsys_wb_next : fsys_held_
 
 // (an FP operation is done in EX when the unit answers it, or when it
 // leaves into the completion queue as the unit takes it)
-assign ex_done = x_pre | (~ex_stall & (is_int ? int_resp : is_fpu ? (fpu_resp_ex | completion_push_ex) : 1'b1));
+assign ex_done = x_pre | ex_regular_done | completion_push_ex;
 // These outer guards already qualify mu_valid. For a non-aborted memory
 // operation, mu_ready is therefore sufficient here; using mu_accept repeats
 // the same completion/backpressure guards in the EX-leave timing cone.
@@ -2547,7 +2570,9 @@ wire [31:0] ea_sum  = ex_a + ex_b;
 // (a value forwarded from MEM is captured in the waiting cycle as WB's is,
 // so either costs one cycle: ea_held)
 logic       ea_held;
-wire        ea_wait = (ex_dec.mem_rd | ex_dec.mem_wr) & ((ex_dec.ra_rd & (fa_mem | fa_wb)) | (ex_use_b & (fb_mem | fb_wb)));
+// (from the registered selects alone, whether or not what they name came:
+// if it left MEM it is in WB, and if it did not leave it is still in MEM)
+wire        ea_wait = (ex_dec.mem_rd | ex_dec.mem_wr) & (fq_a_mem_r | fq_a_upd_r | fq_a_wb | fq_b_mem_r | fq_b_upd_r | fq_b_wb);
 wire        ea_fwd  = ea_wait & ~ea_held;
 wire [31:0] ex_ea   = ex_zero ? {ea_sum[31:5], 5'b00000} : ea_sum;
 /* synthesis translate_off */
@@ -2806,7 +2831,14 @@ logic [RS_N-1:0] ex_rs;
 wire [31:0] int_flat = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) | ({32{ex_rs[8]}} & int_rot) |
                        ({32{ex_rs[9]}} & int_clz) | ({32{ex_rs[10]}} & int_exts) |
                        ({32{ex_rs[11]}} & int_mul_lo) | ({32{ex_rs[12]}} & int_mul_hi) | ({32{ex_rs[13]}} & int_div_q);
-wire [63:0] ex_result = ({64{ex_rs[5]}} & fpu_result) | {({32{ex_rs[4]}} & 32'hFFF80000), int_flat | sys_result};
+// (the rotator, the slowest, meets the rest in the last level)
+(* keep = "true" *) wire [31:0] ex_rot_sel = (ex_dec.ic.sh_reg ? int_rot_mask : ex_mask_i_q) & {32{ex_rs[8]}};
+(* keep = "true" *) wire [31:0] ex_res_rest = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) | ({32{ex_rs[8]}} & int_rot_fill) |
+                       ({32{ex_rs[9]}} & int_clz) | ({32{ex_rs[10]}} & int_exts) |
+                       ({32{ex_rs[11]}} & int_mul_lo) | ({32{ex_rs[12]}} & int_mul_hi) | ({32{ex_rs[13]}} & int_div_q) |
+                       sys_result | ({32{ex_rs[5]}} & fpu_result[31:0]);
+wire [63:0] ex_result = {({32{ex_rs[5]}} & fpu_result[63:32]) | ({32{ex_rs[4]}} & 32'hFFF80000),
+                         ex_res_rest | (int_rot_raw & ex_rot_sel)};
 // CR0 the same way: each operation's zero and sign from its own result, chosen
 // by ex_rs, and a compare's field by its own select, instead of the ALU's
 // choice of its operation's flags and then the integer unit's of its unit's
@@ -2892,13 +2924,36 @@ wire [14:0] fwd_sel_id = fwd_sel(id_uop_f);
 function automatic logic [8:0] mo_match(input dec_t d, input logic wr, input logic [6:0] r, input logic upd, input logic [5:0] ur);
 	mo_match = {wr ? rd_match(d, r) : 6'd0, upd ? ra_match(d, ur) : 3'd0};
 endfunction
-logic [8:0] ex_mo_match_q;
-always_ff @(posedge clk)
-	ex_mo_match_q <= id_to_ex ? (mem_take ? mo_match(id_uop_f, mem_rd_wr, mem_rd, mem_upd, mem_upd_ra)
-	                                      : mo_match(id_uop_f, mo_rd_wr, mo_rd, mo_upd, mo_upd_ra))
-	                          : (mem_take ? mo_match(ex_dec, mem_rd_wr, mem_rd, mem_upd, mem_upd_ra)
-	                                      : mo_match(ex_dec, mo_rd_wr, mo_rd, mo_upd, mo_upd_ra));
-assign mo_dep = mo_valid & (|(ex_mo_match_q & ~{fa_mem, fb_mem, fc_mem, ffa_mem, ffb_mem, ffc_mem, fa_mem, fb_mem, fc_mem}));
+// (An operand MEM's newer slot will hold does not wait for the older one's.
+// Each of the three ways MEM can go on, a queued completion or EX's operation
+// taken or nothing, gives one bit, found from registers; the late signals
+// choose. While mo_valid is set nothing left MEM's newer slot, so no kill.)
+function automatic logic [8:0] mem_mask(input logic [5:0] m, input logic [2:0] u);   // as fa_mem ... are made of them
+	mem_mask = {m[5:3] | u, m[2:0], m[5:3] | u};
+endfunction
+function automatic logic [4:0] dep_sel(input dec_t d);   // {older slot: pop, EX, neither; a load's data: EX's, MEM's own}
+	logic [5:0] c_pop, c_ex, c_mem;
+	logic [2:0] u_ex, u_mem;
+	logic [8:0] old_mem, old_mo;
+	c_pop   = (~completion_queue[completion_head].fp | cq_h_we) ? rd_match(d, completion_queue[completion_head].rd) : 6'd0;
+	c_ex    = ex_rd_wr  ? rd_match(d, ex_rd)  : 6'd0;
+	c_mem   = (mem_valid & mem_rd_wr) ? rd_match(d, mem_rd) : 6'd0;
+	u_ex    = ex_dec.upd ? ra_match(d, ex_dec.ra)  : 3'd0;
+	u_mem   = (mem_valid & mem_upd) ? ra_match(d, mem_upd_ra) : 3'd0;
+	old_mem = mo_match(d, mem_rd_wr, mem_rd, mem_upd, mem_upd_ra);
+	old_mo  = mo_match(d, mo_rd_wr, mo_rd, mo_upd, mo_upd_ra);
+	dep_sel = {|(old_mem & ~mem_mask(c_pop, 3'd0)), |(old_mem & ~mem_mask(c_ex, u_ex)), |(old_mo & ~mem_mask(c_mem, u_mem)),
+	           ex_dec.mem_rd & (|c_ex), mem_load & (|c_mem)};
+endfunction
+wire [4:0] dep_sel_id = dep_sel(id_uop_f), dep_sel_ex = dep_sel(ex_dec);
+wire [4:0] dep_sel_nx = id_to_ex ? dep_sel_id : dep_sel_ex;
+logic mo_dep_q;
+always_ff @(posedge clk) begin
+	mo_dep_q <= mem_take ? (completion_pop ? dep_sel_nx[4] : dep_sel_nx[3]) : dep_sel_nx[2];
+	ld_new_q <= mem_take & ~completion_pop & dep_sel_nx[1];
+	ld_own_q <= ~mem_take & dep_sel_nx[0];
+end
+assign mo_dep = mo_valid & mo_dep_q;
 wire [14:0] fwd_sel_ex = fwd_sel(ex_dec);
 always_ff @(posedge clk)
 	{fq_a_mem_r, fq_b_mem_r, fq_c_mem_r, fq_fa_mem_r, fq_fb_mem_r, fq_fc_mem_r,

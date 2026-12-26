@@ -30,6 +30,7 @@ module DSPPC603_alu
 	                                 // shifts (a under a mask of the count: the 66 MHz work, 2026-10-24)
 	output logic [31:0] log_o,       // each operation's own result, for a flat choice outside (sum is the adder's)
 	output logic [31:0] rot_o,
+	output logic [31:0] rot_raw_o, rot_mask_o, rot_fill_o,   // rot_o's parts: raw & mask | fill
 	input  logic [31:0] mask_imm,    // the immediate forms' mask and the mask rotated by the count, registered
 	input  logic [31:0] mask_rot_imm, // with the operation by the pipeline (from the instruction's bits in ID)
 	output logic        rot_imm_zero, // the rotator's result's zero and sign with the immediate count (SH),
@@ -107,23 +108,39 @@ function automatic logic [31:0] mask_gen(input logic [4:0] mb, input logic [4:0]
 endfunction
 
 logic [5:0]  sh_n;       // shift count; bit 5 means "32 or more" for shifts
-logic [63:0] rotl_dbl, rotr_dbl;
+logic        rot_right;
+logic [4:0]  rot_n;
+logic [31:0] rot_4, rot_16;
 logic [31:0] rot;
 logic [31:0] mask;
-logic [31:0] rot_res;
+logic [31:0] rot_res, rot_fill;
 logic        rot_ca;
 
 always_comb begin
 	sh_n = ctl.sh_reg ? b[5:0] : {1'b0, ctl.sh};
 
-	// a rotator each way, rather than right by n as left by 32-n: the
-	// subtraction was in series with the forwarded rB and the shift
-	// (2026-10-13, at 110 MHz)
-	rotl_dbl = {a, a} << sh_n[4:0];
-	rotr_dbl = {a, a} >> sh_n[4:0];
-	case (ctl.rot_op)
-		ROT_SRW, ROT_SRAW: rot = rotr_dbl[31:0];
-		default:           rot = rotl_dbl[63:32];
+	// one rotator, left: right by n is left by ~n and once more. Three 4:1
+	// steps, the extra place in the last (75 MHz: two rotators doubled the
+	// operands' load)
+	rot_right = (ctl.rot_op == ROT_SRW) | (ctl.rot_op == ROT_SRAW);
+	rot_n     = sh_n[4:0] ^ {5{rot_right}};
+	case (rot_n[1:0])
+		2'd0: rot_4 = a;
+		2'd1: rot_4 = {a[30:0], a[31]};
+		2'd2: rot_4 = {a[29:0], a[31:30]};
+		2'd3: rot_4 = {a[28:0], a[31:29]};
+	endcase
+	case (rot_n[3:2])
+		2'd0: rot_16 = rot_4;
+		2'd1: rot_16 = {rot_4[27:0], rot_4[31:28]};
+		2'd2: rot_16 = {rot_4[23:0], rot_4[31:24]};
+		2'd3: rot_16 = {rot_4[19:0], rot_4[31:20]};
+	endcase
+	case ({rot_n[4], rot_right})
+		2'b00: rot = rot_16;
+		2'b01: rot = {rot_16[30:0], rot_16[31]};
+		2'b10: rot = {rot_16[15:0], rot_16[31:16]};
+		2'b11: rot = {rot_16[14:0], rot_16[31:15]};
 	endcase
 
 	case (ctl.rot_op)
@@ -133,10 +150,11 @@ always_comb begin
 	endcase
 
 	case (ctl.rot_op)
-		ROT_RLWIMI: rot_res = (rot & mask) | (b & ~mask);
-		ROT_SRAW:   rot_res = (rot & mask) | ({32{a[31]}} & ~mask);
-		default:    rot_res = rot & mask;
+		ROT_RLWIMI: rot_fill = b & ~mask;
+		ROT_SRAW:   rot_fill = {32{a[31]}} & ~mask;
+		default:    rot_fill = 32'd0;
 	endcase
+	rot_res = (rot & mask) | rot_fill;
 
 	// sraw, srawi: carry when a negative value loses any one bits: those are
 	// a's low n bits (all of a for a count of 32 or more), found without the
@@ -200,6 +218,9 @@ assign sum = add_sum[31:0];
 
 assign log_o  = log_res;
 assign rot_o  = rot_res;
+assign rot_raw_o  = rot;
+assign rot_mask_o = mask;
+assign rot_fill_o = rot_fill;
 assign clz_o  = {26'd0, clz32(a)};
 assign exts_o = ctl.ext_byte ? {{24{a[7]}}, a[7:0]} : {{16{a[15]}}, a[15:0]};
 

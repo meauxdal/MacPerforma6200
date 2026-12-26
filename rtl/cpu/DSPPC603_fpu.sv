@@ -264,7 +264,7 @@ always_comb begin : simple_ops
 end
 always_ff @(posedge clk) begin
 	simple_result <= simple_now;
-	simple_rdy    <= req_valid & req_simple & ~(resp_valid & resp_ready) & ~flush & ~reset;
+	simple_rdy    <= take & req_simple & ~(resp_valid & resp_ready) & ~flush & ~reset;
 end
 /* synthesis translate_off */
 always_ff @(posedge clk)
@@ -490,6 +490,7 @@ logic [31:0] fpscr_q;
 // x * y + z, or x / z
 logic [52:0] mx, my, mz;
 logic signed [13:0] ex, ey, ez;
+logic signed [13:0] ex_p56, ex_m108;   // ex + 56 and ex - 108, as loaded: fadd's alignment
 logic        s_p_f, s_z_f; // the signs below, while in the front
 logic        s_p;          // sign of the product or quotient
 logic        s_z;          // sign the addend contributes with
@@ -649,9 +650,15 @@ wire [7:0]  add_plz    = p_q[105] ? 8'd55 : 8'd56;
 // one subtraction. The shifter starts from its low byte at once; whether
 // the addend is pinned at the top (a negative distance) or wholly shifted
 // out (beyond 163) is decided beside it and only selects at the end.
-wire signed [13:0] a_dist = ex - ez + 14'sd56;
+wire signed [13:0] a_dist = ex_p56 - ez;
+wire signed [13:0] a_over = ex_m108 - ez;       // ... less 164: negative up to 163
 wire        a_pin      = p_zero | (~z_zero & a_dist[13]);
-wire        a_big      = ~a_dist[13] & (a_dist > 14'sd163);
+wire        a_big      = ~a_over[13];
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & (fstate == F_ALGN) & ((a_dist != ex - ez + 14'sd56) | (~a_pin & (a_big != (a_dist > 14'sd163)))))
+		$fatal(1, "fadd's alignment distance differs");
+/* synthesis translate_on */
 wire [7:0]  algn_sr    = a_pin ? 8'd0 : a_big ? 8'd163 : a_dist[7:0];
 // S_ALGN's sticky bit without OR-ing through the shifter: the addend's bit i
 // sits at 108 + i and is shifted out when that is below the distance, so
@@ -1229,6 +1236,8 @@ always_ff @(posedge clk) begin
 	if (start | ((OPERAND_REG == 0) & (fstate == F_IDLE))) begin
 		// x * y + z
 		mx <= a_m;  ex <= a_e;
+		ex_p56  <= a_e + 14'sd56;
+		ex_m108 <= a_e - 14'sd108;
 		my <= c_m;  ey <= c_e;
 		mz <= b_m;  ez <= b_e;
 		s_p_f  <= s_prod;
@@ -1366,7 +1375,10 @@ always_comb begin
 		end
 	end
 	else begin
-		resp_valid = req_valid & go & op_simple & ~op_compare & simple_rdy;
+		// (without the request: it stays until answered, so what let it in a
+		// cycle ago still holds, unless an interrupt took its instruction, and
+		// then nobody takes the answer)
+		resp_valid = simple_rdy;
 		result     = simple_result;
 		result_we  = 1'b1;
 		// Compare answers from fin_* only. Keep its speculative condition

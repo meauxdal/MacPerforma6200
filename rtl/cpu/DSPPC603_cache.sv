@@ -510,8 +510,18 @@ always_ff @(posedge clk)
 // cache-inhibited, the cache on and not locked, and not a write-through
 // store (which memory takes a word at a time). A miss is filled and looked
 // at again, then answered wide. From the request's registers only.
-assign wide_sure = WRITABLE & k_word & wide_hit & ~r_ci & enable & ~lock & ~(r_we & r_wt) & ~r_snoop;
-assign unc_load = WRITABLE & ~r_we & (r_ci | ~enable);
+// (registered with the request, as unc_load: they are in MEM's room; HID0
+// does not change under a request)
+logic r_sure, r_unc_load;
+assign wide_sure = r_sure;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & (state == S_LOOK) &
+	    ((r_sure != (WRITABLE & k_word & wide_hit & ~r_ci & enable & ~lock & ~(r_we & r_wt) & ~r_snoop)) |
+	     (r_unc_load != (WRITABLE & ~r_we & (r_ci | ~enable)))))
+		$fatal(1, "a request's registered kind differs from its fields");
+/* synthesis translate_on */
+assign unc_load = r_unc_load;
 assign rerr     = ~WRITABLE & (state == S_UANS) & unc_err;
 wire [7:0] st_wwe_next = 8'd1 << (3'd6 - r_word);
 
@@ -783,6 +793,9 @@ always_ff @(posedge clk) begin
 		r_wide       <= wide;
 		r_ci         <= ci;
 		r_wt         <= wt;
+		r_sure       <= WRITABLE & ~payload_snoop & (kind == CK_WORD) & wide & (addr[4:2] != 3'd7) &
+		                ~ci & enable & ~lock & ~(we & wt);
+		r_unc_load   <= WRITABLE & (payload_snoop | ~we) & (ci | ~enable);
 	end
 
 	case (state)

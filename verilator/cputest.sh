@@ -16,6 +16,8 @@ cp --update "$base/pippin/rtl/machine/Pippin_machine.qip" "$dir/tree/rtl/machine
 rsync -rc --delete --include='*.sv' --include='*.qip' --exclude='*' \
     "$here/rtl/cpu/" "$dir/tree/rtl/DSPPC603/"
 cd "$dir/tree"
+# (our units have outputs the upstream benches leave unconnected)
+grep -q PINMISSING verilator/Makefile || sed -i "s/^WARN := -Wall/& -Wno-PINMISSING/" verilator/Makefile
 export DINGUS="$base/dingus" HOME="$dir/home" PYTHONDONTWRITEBYTECODE=1
 export PIPPIN_BUILD="$dir/build" VJOBS=${VJOBS:-6} VERILATOR="verilator -fno-case"
 vectors() { python3 verilator/run.py --cpu 603 > "$dir/vectors.log" 2>&1; }
