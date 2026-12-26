@@ -66,7 +66,7 @@ Give [Capella](https://github.com/mamedev/mame/blob/163c0f30944484b8689670514e2d
 
 **2026-12-26, build A01 (60 MHz, commit 0158854):** without a disk it reaches the blinking floppy icon. With a System 7.5.5 IDE disk it starts to the Finder in about 40 seconds from the core's load, in color at 640×480, with the right time. Mouse, keyboard, menus and windows work, and "About This Macintosh" reports a Power Macintosh with 8,192K.
 
-The same build mounted four drives at once: the IDE disk, a SCSI disk (Mac OS rebuilt its desktop file on it), a CD-ROM from a CUE image and a 1.44 MB floppy. A hard restart brought up the "not shut down properly" notice, so writes to the IDE disk persist. Speedometer 4.02 runs its native tests and names the CPU a PPC603; [performance.md](performance.md) has the scores. Not tried: floppy writes, CD audio, serial.
+The same build mounted four drives at once: the IDE disk, a SCSI disk (Mac OS rebuilt its desktop file on it), a CD-ROM from a CUE image and a 1.44 MB floppy. A hard restart brought up the "not shut down properly" notice, so writes to the IDE disk persist. Speedometer 4.02 runs its native tests and names the CPU a PPC603; [performance.md](performance.md) has the scores.
 
 ### A disk that starts from IDE
 
@@ -77,3 +77,5 @@ The ROM takes its IDE driver from the disk, and images made for SCSI Macs have n
 A-10 Attack! 1.1 starts from its CD on A03 as far as its registration dialog.
 
 **Build A04 (66.67 MHz)** stayed black: a 16-bit millisecond counter in the PRAM host never expired above 65.5 MHz, so the machine was held in reset. Fixed in d0d9089; use A03 or anything after A04.
+
+More on A03: with "Floppy write" on, a folder made and named on the 1.44 MB floppy was in the image file after Put Away. The machine then stood for three hours and twenty minutes with a menu held open, and still answered and kept the time. Restart from the Finder's Special menu shuts down cleanly and comes back to the Finder. Left to try: Shut Down, CD audio, the serial port, NMI and a PRAM image.
