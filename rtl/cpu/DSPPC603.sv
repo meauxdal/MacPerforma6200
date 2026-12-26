@@ -1085,14 +1085,19 @@ logic id_first;
 logic id_last;
 logic id_wait_xer;
 
-DSPPC603_decode decode
-(
-	.insn (id_insn),
-	.dec  (id_dec)
-);
-
-// Capture single-operation ALU indices and eligibility with ID, keeping
-// opcode decode out of the queue's dependency-to-fetch-readiness path.
+// The word is decoded as it is delivered to ID, and ID starts from the
+// registered decode (75 MHz: the decoder was in front of the sequencer,
+// the forwarding selects and EX's registers). A fetch that faulted decodes
+// as nothing.
+always_ff @(posedge clk)
+	if (fetch_deliver) id_dec <= fetch_word.isi ? '0 : fetch_dec;
+/* synthesis translate_off */
+dec_t id_dec_c;
+DSPPC603_decode decode (.insn (id_insn), .dec (id_dec_c));
+always_ff @(posedge clk)
+	if (~reset & id_valid & ~id_isi & (id_dec != id_dec_c))
+		$fatal(1, "ID's registered decode differs from its instruction's");
+/* synthesis translate_on */
 DSPPC603_decode fetch_decode (.insn(fetch_word.insn), .dec(fetch_dec));
 wire fetch_completion_simple = fetch_dec.valid & (fetch_dec.unit == UNIT_ALU) &
     (fetch_dec.seq == SEQ_NONE) & fetch_dec.rd_wr & ~fetch_dec.rc_rd &
@@ -1225,24 +1230,37 @@ logic [31:0] gpr2_ram_fa, gpr2_ram_fb, gpr2_ram_fc, gpr2_ram_sa, gpr2_ram_sc;
 logic [4:0] gpr_lvt_q, gpr2_collision;
 logic [31:0] gpr2_collision_value;
 wire gpr_seq_take = id_take & ~id_last;
+// The fetch copies are read by the word's fixed fields, so that no decode is
+// in front of the RAMs' addresses: a gives rA's field, b rB's, c rS's. ID then
+// picks A (rA, or rS for the logicals and rotates) and B (rB, or rlwimi's rA)
+// by two bits registered with the word (75 MHz).
+wire [5:0] gf_a = {1'b0, fetch_word.insn[20:16]};
+wire [5:0] gf_b = {1'b0, fetch_word.insn[15:11]};
+wire [5:0] gf_c = {1'b0, fetch_word.insn[25:21]};
+logic id_a_rs, id_b_ra;
+always_ff @(posedge clk)
+	if (fetch_deliver) begin
+		id_a_rs <= a_is_rs_of(fetch_word.insn);
+		id_b_ra <= (fetch_word.insn[31:26] == 6'd20);
+	end
 logic [31:0] gpr_ram_fa, gpr_ram_fb, gpr_ram_fc, gpr_ram_sa, gpr_ram_sc;
 logic [4:0] gpr_collision;
 logic [31:0] gpr_collision_value;
 logic gpr_held_ac, gpr_held_b, gpr_from_sequence;
 logic [31:0] gpr_held_a_value, gpr_held_b_value, gpr_held_c_value;
 always_ff @(posedge clk) begin
-	gpr_ram_fa <= gpr_fetch_a[fetch_dec.ra];
-	gpr_ram_fb <= gpr_fetch_b[fetch_dec.rb];
-	gpr_ram_fc <= gpr_fetch_c[fetch_dec.rc];
+	gpr_ram_fa <= gpr_fetch_a[gf_a];
+	gpr_ram_fb <= gpr_fetch_b[gf_b];
+	gpr_ram_fc <= gpr_fetch_c[gf_c];
 	gpr_ram_sa <= gpr_sequence_a[seq_next_ra];
 	gpr_ram_sc <= gpr_sequence_c[seq_next_rc];
-	gpr2_ram_fa <= gpr2_fetch_a[fetch_dec.ra];
-	gpr2_ram_fb <= gpr2_fetch_b[fetch_dec.rb];
-	gpr2_ram_fc <= gpr2_fetch_c[fetch_dec.rc];
+	gpr2_ram_fa <= gpr2_fetch_a[gf_a];
+	gpr2_ram_fb <= gpr2_fetch_b[gf_b];
+	gpr2_ram_fc <= gpr2_fetch_c[gf_c];
 	gpr2_ram_sa <= gpr2_sequence_a[seq_next_ra];
 	gpr2_ram_sc <= gpr2_sequence_c[seq_next_rc];
-	gpr_lvt_q <= {gpr_lvt[seq_next_rc], gpr_lvt[seq_next_ra], gpr_lvt[fetch_dec.rc], gpr_lvt[fetch_dec.rb],
-	              gpr_lvt[fetch_dec.ra]};
+	gpr_lvt_q <= {gpr_lvt[seq_next_rc], gpr_lvt[seq_next_ra], gpr_lvt[gf_c], gpr_lvt[gf_b],
+	              gpr_lvt[gf_a]};
 	if (gpr_write2) begin
 		gpr2_fetch_a[wb_upd_ra] <= wb_upd_val;
 		gpr2_fetch_b[wb_upd_ra] <= wb_upd_val;
@@ -1253,9 +1271,9 @@ always_ff @(posedge clk) begin
 	if (gpr_write) gpr_lvt[wb_rd[5:0]] <= 1'b0;
 	if (gpr_write2) gpr_lvt[wb_upd_ra] <= 1'b1;
 	if (reset) gpr_lvt <= '0;
-	gpr2_collision[0] <= gpr_write2 & (wb_upd_ra == fetch_dec.ra);
-	gpr2_collision[1] <= gpr_write2 & (wb_upd_ra == fetch_dec.rb);
-	gpr2_collision[2] <= gpr_write2 & (wb_upd_ra == fetch_dec.rc);
+	gpr2_collision[0] <= gpr_write2 & (wb_upd_ra == gf_a);
+	gpr2_collision[1] <= gpr_write2 & (wb_upd_ra == gf_b);
+	gpr2_collision[2] <= gpr_write2 & (wb_upd_ra == gf_c);
 	gpr2_collision[3] <= gpr_write2 & (wb_upd_ra == seq_next_ra);
 	gpr2_collision[4] <= gpr_write2 & (wb_upd_ra == seq_next_rc);
 	gpr2_collision_value <= wb_upd_val;
@@ -1266,9 +1284,9 @@ always_ff @(posedge clk) begin
 		gpr_sequence_a[wb_rd[5:0]] <= wb_result[31:0];
 		gpr_sequence_c[wb_rd[5:0]] <= wb_result[31:0];
 	end
-	gpr_collision[0] <= gpr_write & (wb_rd[5:0] == fetch_dec.ra);
-	gpr_collision[1] <= gpr_write & (wb_rd[5:0] == fetch_dec.rb);
-	gpr_collision[2] <= gpr_write & (wb_rd[5:0] == fetch_dec.rc);
+	gpr_collision[0] <= gpr_write & (wb_rd[5:0] == gf_a);
+	gpr_collision[1] <= gpr_write & (wb_rd[5:0] == gf_b);
+	gpr_collision[2] <= gpr_write & (wb_rd[5:0] == gf_c);
 	gpr_collision[3] <= gpr_write & (wb_rd[5:0] == seq_next_ra);
 	gpr_collision[4] <= gpr_write & (wb_rd[5:0] == seq_next_rc);
 	gpr_collision_value <= wb_result[31:0];
@@ -1321,12 +1339,12 @@ wire [31:0] id_reg_a = (mem_upd_fwd & (mem_upd_ra == id_ra_q)) ? mem_result[31:0
     (gpr_write2 & (wb_upd_ra == id_ra_q)) ? wb_upd_val :
     (gpr_write & (wb_rd[5:0] == id_ra_q)) ? wb_result[31:0] :
     gpr_held_ac ? gpr_held_a_value :
-    gpr_from_sequence ? gpr_rd_sa : gpr_rd_fa;
+    gpr_from_sequence ? gpr_rd_sa : id_a_rs ? gpr_rd_fc : gpr_rd_fa;
 wire [31:0] id_reg_b = (mem_upd_fwd & (mem_upd_ra == id_rb_q)) ? mem_result[31:0] :
     (mo_valid & mo_upd & (mo_upd_ra == id_rb_q)) ? mo_result :
     (gpr_write2 & (wb_upd_ra == id_rb_q)) ? wb_upd_val :
     (gpr_write & (wb_rd[5:0] == id_rb_q)) ? wb_result[31:0] :
-    gpr_held_b ? gpr_held_b_value : gpr_rd_fb;
+    gpr_held_b ? gpr_held_b_value : id_b_ra ? gpr_rd_fa : gpr_rd_fb;
 wire [31:0] id_reg_c = (mem_upd_fwd & (mem_upd_ra == id_rc_q)) ? mem_result[31:0] :
     (mo_valid & mo_upd & (mo_upd_ra == id_rc_q)) ? mo_result :
     (gpr_write2 & (wb_upd_ra == id_rc_q)) ? wb_upd_val :
@@ -1885,8 +1903,8 @@ wire fp_trap_on = msr[MSR_FE0] | msr[MSR_FE1];   // FP enabled exceptions trap
 // EX's request to the FPU, withdrawn once the unit has taken it: the unit's
 // front is free again before the answer (a second operation may follow it
 // in), so a request still presented would be taken twice.
-// A move, a select or the like is answered in its request's cycle from no
-// state (fpu_req_simple): that request stays presented until EX takes the
+// A move, a select or the like is answered from no state, a cycle after its
+// request (fpu_req_simple): that request stays presented until EX takes the
 // answer, and such an operation is never queued (its answer would come in
 // the cycle of its request, before the order FIFO knows it).
 logic ex_fpu_taken;
@@ -2457,7 +2475,11 @@ wire        ex_zero = (ex_dec.cop == CK_ZERO);
 // (ea_fwd: one cycle after WB's forward, two after MEM's; the held operands
 // capture the forwarded values); checked against the unit's sum below.
 wire [31:0] ea_sum  = ex_a + ex_b;
-wire        ea_fwd  = ex_mem_access & ((ex_dec.ra_rd & (fa_mem | fa_wb)) | (ex_use_b & (fb_mem | fb_wb)));
+// (a value forwarded from MEM is captured in the waiting cycle as WB's is,
+// so either costs one cycle: ea_held)
+logic       ea_held;
+wire        ea_wait = (ex_dec.mem_rd | ex_dec.mem_wr) & ((ex_dec.ra_rd & (fa_mem | fa_wb)) | (ex_use_b & (fb_mem | fb_wb)));
+wire        ea_fwd  = ea_wait & ~ea_held;
 wire [31:0] ex_ea   = ex_zero ? {ea_sum[31:5], 5'b00000} : ea_sum;
 /* synthesis translate_off */
 always_ff @(posedge clk)
@@ -2468,7 +2490,8 @@ always_ff @(posedge clk)
 // the 604 does not perform these accesses unless they are word-aligned
 wire x_align_w = (ex_dec.mem_rd | ex_dec.mem_wr) &
                  ((ex_dec.seq == SEQ_MULTI) | ex_dec.mem_fp | (ex_dec.resv != RESV_NONE)) &
-                 (int_sum[1:0] != 2'b00);
+                 (ea_sum[1:0] != 2'b00);
+// (from the registers' sum: an access whose operand is still forwarded waits)
 // ... and dcbz takes an alignment exception while the data cache is
 // disabled or locked (HID0[DCE], HID0[DLOCK]); the same for a write-through
 // or cache-inhibited page is decided in MEM, where the page is known
@@ -2478,9 +2501,9 @@ wire x_align_z = ex_zero & (~hid0[14] | hid0[12]);
 // DSI on the second page restarts it (603e manual 2.3.4.3.6, 4.5.6, 4.5.6.1.1).)
 // ... and in little-endian mode, any access the 604 cannot munge: one not
 // naturally aligned, lmw/stmw, the string forms
-wire [2:0] ex_mis = (ex_dec.mem_n == 4'd8) ? int_sum[2:0] :
-                    (ex_dec.mem_n == 4'd4) ? {1'b0, int_sum[1:0]} :
-                    (ex_dec.mem_n == 4'd2) ? {2'b00, int_sum[0]} : 3'b000;
+wire [2:0] ex_mis = (ex_dec.mem_n == 4'd8) ? ea_sum[2:0] :
+                    (ex_dec.mem_n == 4'd4) ? {1'b0, ea_sum[1:0]} :
+                    (ex_dec.mem_n == 4'd2) ? {2'b00, ea_sum[0]} : 3'b000;
 wire x_align_le = le_on & (ex_dec.mem_rd | ex_dec.mem_wr) &
                   ((ex_mis != 3'b000) | (ex_dec.seq == SEQ_MULTI) | (ex_dec.str_bytes != 7'd0));
 wire x_align  = x_align_w | x_align_z | x_align_le;
@@ -2720,7 +2743,13 @@ wire [63:0] ex_result = ({64{ex_rs[5]}} & fpu_result) | {({32{ex_rs[4]}} & 32'hF
 // choice of its operation's flags and then the integer unit's of its unit's
 // (two choice levels behind the rotator were the slowest family at 66 MHz,
 // 2026-10-24: a forwarded rB into a record-form shift's count, into CR0)
-wire int_zero_flat = (ex_rs[6] & ~(|int_sum)) | (ex_rs[7] & ~(|int_log)) | (ex_rs[8] & (ex_dec.ic.sh_reg ? ~(|rot_res_q) : int_rot_imm_zero)) |
+// The adder's zero beside the adder: a sum is zero when every bit's carry in
+// equals the operands' XOR there, the bits below, zero too, having carried out
+// their OR.
+wire [31:0] zs_a = ex_dec.ic.inv_a ? ~op_a : op_a;
+wire        zs_ci = (ex_dec.ic.cin == CIN_ONE) | ((ex_dec.ic.cin == CIN_CA) & xer[29]);
+wire        int_sum_zero = ((zs_a ^ op_b) == {zs_a[30:0] | op_b[30:0], zs_ci});
+wire int_zero_flat = (ex_rs[6] & int_sum_zero) | (ex_rs[7] & ~(|int_log)) | (ex_rs[8] & (ex_dec.ic.sh_reg ? ~(|rot_res_q) : int_rot_imm_zero)) |
                      (ex_rs[9] & ~(|int_clz)) | (ex_rs[10] & ~(|int_exts)) |
                      (ex_rs[11] & ~(|int_mul_lo)) | (ex_rs[12] & ~(|int_mul_hi)) | (ex_rs[13] & ~(|int_div_q));
 wire int_neg_flat  = (ex_rs[6] & int_sum[31]) | (ex_rs[7] & int_log[31]) | (ex_rs[8] & (ex_dec.ic.sh_reg ? rot_res_q[31] : int_rot_imm_neg)) |
@@ -2868,6 +2897,8 @@ always_ff @(posedge clk) begin
 	if (ex_leave | id_to_ex | reset) rot_held <= 1'b0;
 	else if (rot_chk & ~ex_stall_ops) rot_held <= 1'b1;
 	if (rot_chk & ~rot_held) rot_res_q <= int_rot;
+	if (ex_leave | id_to_ex | reset) ea_held <= 1'b0;
+	else if (ea_wait & ~ex_stall_ops) ea_held <= 1'b1;
 end
 
 always_ff @(posedge clk) begin
@@ -2923,6 +2954,8 @@ always_ff @(posedge clk) begin
 		if (fa_wb & ~fa_mem) ex_a <= wb_result[31:0];
 		if (fb_wb & ~fb_mem) ex_b <= wb_result[31:0];
 		if (fc_wb & ~fc_mem) ex_c <= wb_result[31:0];
+		if (fq_a_mem & ~mem_load) ex_a <= mem_result[31:0];   // (for the address: ea_held)
+		if (fq_b_mem & ~mem_load) ex_b <= mem_result[31:0];
 		if (fq_a_upd & ~fq_a_mem) ex_a <= mem_result[31:0];   // a load with update's rA, before WB
 		if (fq_b_upd & ~fq_b_mem) ex_b <= mem_result[31:0];
 		if (fq_c_upd & ~fq_c_mem) ex_c <= mem_result[31:0];

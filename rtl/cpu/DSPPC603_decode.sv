@@ -48,16 +48,7 @@ wire        a_nz = (insn[20:16] != 5'd0); // (rA|0) reads a register
 // not wait for the whole decode. A is rS (the rD field) for the rotates, the
 // logical and shift instructions and the moves to CR, the SPRs, MSR and the
 // segment registers; B is rA for rlwimi; C, the value a store writes, is rS.
-wire x31_a_rs = (xo10 == 10'd26)  | (xo10 == 10'd922) | (xo10 == 10'd954) |             // cntlzw, extsh, extsb
-                (xo10 == 10'd28)  | (xo10 == 10'd60)  | (xo10 == 10'd124) |             // and, andc, nor
-                (xo10 == 10'd284) | (xo10 == 10'd316) | (xo10 == 10'd412) |             // eqv, xor, orc
-                (xo10 == 10'd444) | (xo10 == 10'd476) |                                  // or, nand
-                (xo10 == 10'd24)  | (xo10 == 10'd536) | (xo10 == 10'd792) | (xo10 == 10'd824) |   // slw, srw, sraw, srawi
-                (xo10 == 10'd144) | (xo10 == 10'd467) | (xo10 == 10'd146) |             // mtcrf, mtspr, mtmsr
-                (xo10 == 10'd210) | (xo10 == 10'd242);                                   // mtsr, mtsrin
-wire a_is_rs  = (opcd == 6'd20) | (opcd == 6'd21) | (opcd == 6'd23) |                   // rlwimi, rlwinm, rlwnm
-                (opcd[5:2] == 4'b0110) | (opcd[5:1] == 5'b01110) |                       // ori ... andis. (24-29)
-                ((opcd == 6'd31) & x31_a_rs);
+wire a_is_rs  = a_is_rs_of(insn);
 
 wire [31:0] simm  = {{16{insn[15]}}, insn[15:0]};
 wire [31:0] uimm  = {16'd0, insn[15:0]};

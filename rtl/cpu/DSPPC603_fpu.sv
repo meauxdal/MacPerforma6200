@@ -16,7 +16,8 @@
 //    and fpscr_in steady until the response is taken. resp_valid stays high,
 //    with the results, until a cycle in which resp_ready is high too.
 //
-//    fmr fneg fabs fnabs fsel                same cycle (combinational)
+//    fmr fneg fabs fnabs fsel                the cycle after the request,
+//                                           which stays until then
 //    fcmpu fcmpo                            operand + response registers
 //    everything else                        several cycles, see the stages
 //
@@ -242,19 +243,33 @@ always_comb begin : compare_fpscr
 	                         1'b1, {fpscr_i_q[16], cmp_cc});
 end
 
+// (a move's or select's result is registered, so that the requester's
+// forwarding and the select's test of frA do not meet the result's way out in
+// one cycle: 75 MHz)
+logic        simple_rdy;     // simple_result is the request's
+logic [63:0] simple_now;
 always_comb begin : simple_ops
-	simple_result = ib;
+	simple_now    = ib;
 	simple_fpscr  = ifpscr;
 	simple_cr     = ifpscr[31:28];
 
 	case (ictl.op)
-		FPU_NEG:  simple_result = {~ib[63], ib[62:0]};
-		FPU_ABS:  simple_result = {1'b0, ib[62:0]};
-		FPU_NABS: simple_result = {1'b1, ib[62:0]};
-		FPU_SEL:  simple_result = (~a_nan & (a_zero | ~a_s)) ? ic : ib;
+		FPU_NEG:  simple_now = {~ib[63], ib[62:0]};
+		FPU_ABS:  simple_now = {1'b0, ib[62:0]};
+		FPU_NABS: simple_now = {1'b1, ib[62:0]};
+		FPU_SEL:  simple_now = (~a_nan & (a_zero | ~a_s)) ? ic : ib;
 		default: ;
 	endcase
 end
+always_ff @(posedge clk) begin
+	simple_result <= simple_now;
+	simple_rdy    <= req_valid & req_simple & ~(resp_valid & resp_ready) & ~flush & ~reset;
+end
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & req_valid & req_simple & simple_rdy & (simple_result != simple_now))
+		$fatal(1, "a move's operands changed while it was presented");
+/* synthesis translate_on */
 
 // ---- results that need no arithmetic ---------------------------------------
 // NaN operands, infinities, zeros and the invalid operations: found in the
@@ -1364,7 +1379,7 @@ always_comb begin
 		end
 	end
 	else begin
-		resp_valid = req_valid & go & op_simple & ~op_compare;
+		resp_valid = req_valid & go & op_simple & ~op_compare & simple_rdy;
 		result     = simple_result;
 		result_we  = 1'b1;
 		// Compare has no response until S_DONE. Keep its speculative condition

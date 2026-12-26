@@ -1,10 +1,10 @@
 //============================================================================
 //
 //  DSPPC603 - PowerPC 603-class CPU core
-//  Integer divider: 32 / 32, signed or unsigned, four quotient bits per
-//  clock (two radix-4 steps in cascade), the dividend's leading zero pairs
-//  skipped, and the quotient's leading zero digits that the divisor's size
-//  guarantees (3-11 clocks from start to done)
+//  Integer divider: 32 / 32, signed or unsigned, two quotient bits per
+//  clock, the dividend's leading zero pairs skipped, and the quotient's
+//  leading zero digits that the divisor's size guarantees (5 to 21 clocks
+//  from start to done; a 603 takes 37)
 //
 //  The architecture leaves the quotient undefined for a zero divisor and for
 //  0x80000000 / -1. This divider returns what a real PowerPC 603e (Performa
@@ -38,7 +38,9 @@ module DSPPC603_div
 
 typedef enum logic [2:0] {
 	S_IDLE,
-	S_PRE,
+	S_PRE,       // leading zeros of both counted
+	S_SKIP,      // how far to shift
+	S_SHIFT,
 	S_RUN,
 	S_FIX,
 	S_DONE
@@ -78,11 +80,11 @@ wire quo_zero = (quo == 32'd0);
 // Do them at once (at most all the steps left).
 logic [5:0] lz_b;                        // leading zeros of the divisor (nonzero here)
 DSPPC603_lzc #(.WIDTH(32)) dvs_lzc (.in(dvs), .count(lz_b));
-wire [4:0]  steps   = 5'd16 - {1'b0, lz_pairs};
-wire [4:0]  t0      = (5'd31 - lz_b[4:0]) >> 1;              // floor((B - 1) / 2), B = 32 - lz_b
-wire [4:0]  skip    = (t0 < steps) ? t0 : steps;
-wire [5:0]  pre_sh  = {1'b0, lz_pairs, 1'b0} + {skip, 1'b0};   // dividend bits moved: 2 * (pairs + skip)
-wire [63:0] pre_rq  = {32'd0, quo} << pre_sh;
+logic [4:0] steps_q, t0_q;               // t0 is floor((B - 1) / 2), B = 32 - lz_b
+wire [4:0]  skip    = (t0_q < steps_q) ? t0_q : steps_q;
+logic [5:0] pre_sh_q;                    // dividend bits moved: 2 * (pairs + skip)
+wire [63:0] pre_rq  = {32'd0, quo} << pre_sh_q;
+logic       zero_q;                      // no step left
 
 // one radix-4 restoring step: the largest of 0-3 divisors that fits, all
 // three tried in parallel (rem < dvs, so rem_sh < 4 * dvs)
@@ -93,15 +95,6 @@ wire [34:0] diff3  = {1'b0, rem_sh} - {1'b0, dvs3};
 wire [1:0]  digit  = ~diff3[34] ? 2'd3 : ~diff2[34] ? 2'd2 : ~diff1[34] ? 2'd1 : 2'd0;
 wire [31:0] rem_nx = ~diff3[34] ? diff3[31:0] : ~diff2[34] ? diff2[31:0] :
                      ~diff1[34] ? diff1[31:0] : rem_sh[31:0];
-
-// the next step behind it, in the same clock
-wire [33:0] rem_sh_b = {rem_nx, quo[29:28]};
-wire [34:0] diff1_b  = {1'b0, rem_sh_b} - {3'b000, dvs};
-wire [34:0] diff2_b  = {1'b0, rem_sh_b} - {2'b00, dvs, 1'b0};
-wire [34:0] diff3_b  = {1'b0, rem_sh_b} - {1'b0, dvs3};
-wire [1:0]  digit_b  = ~diff3_b[34] ? 2'd3 : ~diff2_b[34] ? 2'd2 : ~diff1_b[34] ? 2'd1 : 2'd0;
-wire [31:0] rem_nx_b = ~diff3_b[34] ? diff3_b[31:0] : ~diff2_b[34] ? diff2_b[31:0] :
-                       ~diff1_b[34] ? diff1_b[31:0] : rem_sh_b[31:0];
 
 always_ff @(posedge clk) begin
 	case (state)
@@ -123,10 +116,10 @@ always_ff @(posedge clk) begin
 	end
 
 	S_PRE: begin
-		dvs3  <= {2'b00, dvs} + {1'b0, dvs, 1'b0};
-		rem   <= pre_rq[63:32];
-		quo   <= pre_rq[31:0];
-		count <= 4'(steps - skip - 5'd1);
+		dvs3    <= {2'b00, dvs} + {1'b0, dvs, 1'b0};
+		steps_q <= 5'd16 - {1'b0, lz_pairs};
+		t0_q    <= (5'd31 - lz_b[4:0]) >> 1;
+		zero_q  <= quo_zero;
 		if (by_zero_q) begin
 			quotient <= a_lo_q;
 			state    <= S_DONE;
@@ -135,22 +128,28 @@ always_ff @(posedge clk) begin
 			quotient <= 32'h80000000;
 			state    <= S_DONE;
 		end
-		else state <= (quo_zero | (skip == steps)) ? S_FIX : S_RUN;
+		else state <= S_SKIP;
+	end
+
+	S_SKIP: begin
+		// (16 - steps leading pairs, and the divisor's)
+		pre_sh_q <= {5'd16 - steps_q + skip, 1'b0};
+		count    <= 4'(steps_q - skip - 5'd1);
+		zero_q   <= zero_q | (t0_q >= steps_q);
+		state    <= S_SHIFT;
+	end
+
+	S_SHIFT: begin
+		rem   <= pre_rq[63:32];
+		quo   <= pre_rq[31:0];
+		state <= zero_q ? S_FIX : S_RUN;
 	end
 
 	S_RUN: begin
-		// two steps a clock; the last one alone when the count is odd
-		if (count == 4'd0) begin
-			rem   <= rem_nx;
-			quo   <= {quo[29:0], digit};
-			state <= S_FIX;
-		end
-		else begin
-			rem   <= rem_nx_b;
-			quo   <= {quo[27:0], digit, digit_b};
-			count <= count - 4'd2;
-			if (count == 4'd1) state <= S_FIX;
-		end
+		rem   <= rem_nx;
+		quo   <= {quo[29:0], digit};
+		count <= count - 4'd1;
+		if (count == 4'd0) state <= S_FIX;
 	end
 
 	S_FIX: begin

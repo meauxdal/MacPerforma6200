@@ -330,8 +330,17 @@ logic [WAYS-1:0] hit_w;
 // Compare each candidate before selecting the newest forwarded tag. A
 // pending write takes priority over the colliding write, then the RAM.
 // Keep the comparisons separate so the wide tag mux is off the hit path.
-(* keep = "true" *) wire pending_tag_hit = wr_tag_wd.valid && wr_tag_wd.tag == r_tag;
-(* keep = "true" *) wire landed_tag_hit = landed_tag.valid && landed_tag.tag == r_tag;
+// (The read-only cache's only writes a lookup can meet are a snoop's
+// invalidations: a fill looks again a cycle after its write has landed. So
+// they are plainly no hit, with no compare; checked below.)
+(* keep = "true" *) wire pending_tag_hit = WRITABLE && wr_tag_wd.valid && wr_tag_wd.tag == r_tag;
+(* keep = "true" *) wire landed_tag_hit = WRITABLE && landed_tag.valid && landed_tag.tag == r_tag;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~WRITABLE & ~reset & ((state == S_LOOK) | (state == S_SNOOP)) &
+	    ((forward_pending & (|wr_tag_we) & wr_tag_wd.valid) | ((|landed_tag_we) & landed_tag.valid)))
+		$fatal(1, "the read-only cache's lookup met a write that is no invalidation");
+/* synthesis translate_on */
 (* keep = "true" *) wire [WAYS-1:0] ram_tag_hit;
 genvar gh;
 generate
