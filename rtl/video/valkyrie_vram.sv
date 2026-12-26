@@ -86,8 +86,17 @@ module valkyrie_vram #(
     wire         hit = tag_q == {1'b1, r_addr[19:12]};
     always_ff @(posedge clk) begin
         cache_q <= cache[{r_addr[11:5], look}];
-        if (cw_en) for (int i = 0; i < 8; i++)
-            if (cw_be[i]) cache[cw_addr][i] <= cw_data[8*i +: 8];
+        // spelled out: Quartus 17.0 builds a loop here out of flip-flops
+        if (cw_en) begin
+            if (cw_be[0]) cache[cw_addr][0] <= cw_data[7:0];
+            if (cw_be[1]) cache[cw_addr][1] <= cw_data[15:8];
+            if (cw_be[2]) cache[cw_addr][2] <= cw_data[23:16];
+            if (cw_be[3]) cache[cw_addr][3] <= cw_data[31:24];
+            if (cw_be[4]) cache[cw_addr][4] <= cw_data[39:32];
+            if (cw_be[5]) cache[cw_addr][5] <= cw_data[47:40];
+            if (cw_be[6]) cache[cw_addr][6] <= cw_data[55:48];
+            if (cw_be[7]) cache[cw_addr][7] <= cw_data[63:56];
+        end
     end
     always_ff @(posedge clk) begin
         tag_q <= tags[r_addr[11:6]];
@@ -414,7 +423,7 @@ module valkyrie_vram #(
     // =============================================================== DDR3
     // Reads come back in the order they went out; this remembers whose they
     // are. An entry: {CPU's, video, last of its line, first place, beats - 1}
-    logic [16:0] flight [0:3];
+    (* ramstyle = "logic" *) logic [16:0] flight [0:3];
     logic [16:0] f_new;
     logic [1:0]  fl_w, fl_r;
     logic [2:0]  fl_count;

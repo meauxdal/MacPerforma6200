@@ -59,6 +59,10 @@ The scaler's DDR3 port can lose step at startup, which shows as a black or displ
 - The RAMDAC and byte registers ignore a beat without the top byte enabled.
 - Timings 14 and 15 (1024×768) are ignored, as in MAME.
 
+## Size
+
+Quartus 17.0's synthesis of `valkyrie` alone gives 1,591 ALMs (an estimate), 2,094 registers, 16 M10Ks and no DSP blocks. The timing estimate before placement leaves 2.9 ns at 75 MHz and 4.2 ns at 57.6 MHz. The slowest paths are two levels of logic behind a state bit with a large fan-out. It has not been fitted yet.
+
 ## Checks
 
 `bash verilator/video/run.sh [SEED]` in WSL lints everything and runs 54 tests in about 25 seconds:

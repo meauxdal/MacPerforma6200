@@ -118,7 +118,8 @@ module valkyrie_clkgen (
         start <= {start[0], p_written};
         if (start[0]) begin
             step <= {8'd0, n} << p[2:0];
-            left <= {9'd0, m} * 17'd309;
+            left <= {1'b0, m, 8'd0} + {4'd0, m, 5'd0} + {5'd0, m, 4'd0} +
+                    {7'd0, m, 2'd0} + {9'd0, m};
         end
         if (start[1]) begin
             count <= 8'd0;
