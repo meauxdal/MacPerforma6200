@@ -24,6 +24,9 @@
 //============================================================================
 
 module DSPPC603_decode
+#(
+	parameter bit CLEAR = 1'b1               // an invalid instruction's fields are all zero (0: only valid is)
+)
 (
 	input  logic [31:0]        insn,
 	output DSPPC603_pkg::dec_t dec
@@ -650,7 +653,7 @@ always_comb begin
 	              (dec.sys == SYS_MCRFS)));
 
 	// nothing about an unimplemented instruction may look like a request
-	if (!dec.valid) dec = '0;
+	if (CLEAR && !dec.valid) dec = '0;
 end
 
 endmodule

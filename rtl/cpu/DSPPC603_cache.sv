@@ -309,7 +309,9 @@ logic pending_set_match;
 always_ff @(posedge clk) pending_set_match <= (rd_idx == r_idx);
 wire forward_pending = wr_pend & pending_set_match;
 assign dbg_wr_v    = (|tag_we) | (|data_we);
-assign dbg_wr_info = {4'(state), 2'(data_we), 2'(tag_we), tag_wd.valid, tag_wd.dirty, wr_pend, 5'd0};
+// (the state is not among them: its bits read here kept Quartus from coding it
+// as a state machine)
+assign dbg_wr_info = {4'd0, 2'(data_we), 2'(tag_we), tag_wd.valid, tag_wd.dirty, wr_pend, 5'd0};
 assign dbg_wr_addr = {tag_wd.tag, wr_idx, pending_wword};
 assign dbg_wr_data = pending_st;
 /* synthesis translate_off */
@@ -420,8 +422,7 @@ assign rdata  = LATE_ANSWER ? ans_data_q : ans_data;
 assign rvalid_wide = LATE_ANSWER ? ans_wide_q : ans_wide;
 assign rdata_next = LATE_ANSWER ? ans_data_next_q : ans_data_next;
 // (S_UANS's word stands in every way, and every way is chosen)
-wire ans_other = (state == S_UANS) | (WRITABLE & (state == S_WB) & mem_ack & ~r_after_wb & ~k_zero & ~r_snoop) |
-                 ((state == S_ICBI) & inv_ack);
+wire ans_other = (state == S_UANS);
 assign lookup_hit = hit;
 assign rv_hit     = ((state == S_LOOK) & ans_hit)  | ans_other;
 assign rv_miss    = ((state == S_LOOK) & ans_miss) | ans_other;
@@ -672,10 +673,7 @@ always_comb begin
 			// write, or is making room for a line-zero
 			tag_we[r_way] = 1'b1;
 			tag_wd = {~(r_snoop_we | k_flush | k_zero), 1'b0, wb_tag};
-			if (~r_after_wb & ~k_zero) begin
-				ans_now    = ~r_snoop;
-				snoop_ack = r_snoop;
-			end
+			if (~r_after_wb & ~k_zero) snoop_ack = r_snoop;   // (a dcbf or dcbst: -> S_UANS)
 		end
 	end
 
@@ -688,8 +686,7 @@ always_comb begin
 	end
 
 	S_ICBI: begin
-		inv_req = 1'b1;
-		ans_now  = inv_ack;
+		inv_req = 1'b1;                          // -> S_UANS
 	end
 
 	S_SNOOP: begin
@@ -869,7 +866,7 @@ always_ff @(posedge clk) begin
 	S_WB: if (mem_ack) begin
 		if (r_after_wb)  state <= S_FILL;
 		else if (k_zero) state <= S_RETRY;
-		else             state <= S_IDLE;
+		else             state <= r_snoop ? S_IDLE : S_UANS;
 	end
 
 	S_FILL: if (mem_ack) begin
@@ -880,7 +877,7 @@ always_ff @(posedge clk) begin
 
 	S_RETRY: state <= S_LOOK;
 
-	S_ICBI: if (inv_ack) state <= S_IDLE;
+	S_ICBI: if (inv_ack) state <= S_UANS;
 
 	S_SNOOP: begin
 		if (enable & hit & tag_q[hit_sel].dirty) begin

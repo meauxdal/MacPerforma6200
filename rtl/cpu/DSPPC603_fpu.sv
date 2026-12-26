@@ -490,7 +490,7 @@ logic [31:0] fpscr_q;
 // x * y + z, or x / z
 logic [52:0] mx, my, mz;
 logic signed [13:0] ex, ey, ez;
-logic signed [13:0] ex_p56, ex_m108;   // ex + 56 and ex - 108, as loaded: fadd's alignment
+logic signed [13:0] ex_p56, ex_m108, ex_m52;   // ex + 56, - 108, - 52, as loaded: fadd's alignment
 logic        s_p_f, s_z_f; // the signs below, while in the front
 logic        s_p;          // sign of the product or quotient
 logic        s_z;          // sign the addend contributes with
@@ -661,15 +661,28 @@ always_ff @(posedge clk)
 /* synthesis translate_on */
 wire [7:0]  algn_sr    = a_pin ? 8'd0 : a_big ? 8'd163 : a_dist[7:0];
 // S_ALGN's sticky bit without OR-ing through the shifter: the addend's bit i
-// sits at 108 + i and is shifted out when that is below the distance, so
-// some one is lost exactly when the distance exceeds 108 plus its trailing
-// zero count (from mz, a register, beside the distance).
-logic [52:0] mz_rev;
-always_comb for (int i = 0; i < 53; i++) mz_rev[i] = mz[52 - i];
-logic [5:0]  mz_tz;
-DSPPC603_lzc #(.WIDTH(53)) mz_tzc (.in(mz_rev), .count(mz_tz));
+// sits at 108 + i and is shifted out when that is below the distance: its
+// lowest distance - 108 bits are lost, tested under a mask beside the shift.
+wire signed [13:0] a_lost = ex_m52 - ez;
+logic [15:0] lost_fine;
+logic        lost_any;
+always_comb begin
+	lost_fine = ~(16'hFFFF << a_lost[3:0]);
+	lost_any  = (a_lost[12:6] != 7'd0) & (|mz);
+	for (int g = 0; g < 4; g++) begin
+		if (a_lost[5:4] > 2'(g))       lost_any = lost_any | (|16'(mz >> (16 * g)));
+		else if (a_lost[5:4] == 2'(g)) lost_any = lost_any | (|(16'(mz >> (16 * g)) & lost_fine));
+	end
+end
 wire [160:0] a_sh      = {mz, 108'd0} >> a_dist[7:0];
-wire        algn_st    = ~a_pin & (a_big ? (mz != 53'd0) : ({1'b0, a_dist[7:0]} > (9'd108 + {3'd0, mz_tz})));
+wire        algn_st    = ~a_pin & ~a_lost[13] & lost_any;
+/* synthesis translate_off */
+logic [161:0] algn_ref;
+always_comb algn_ref = align_z(mz, algn_sr);
+always_ff @(posedge clk)
+	if (~reset & (fstate == F_ALGN) & (algn_st != algn_ref[0]))
+		$fatal(1, "fadd's sticky bit differs from the shifter's");
+/* synthesis translate_on */
 wire [160:0] algn_zal  = a_pin ? {mz, 108'd0} : a_big ? 161'd0 : a_sh;
 wire [7:0]  add_lz_eff = (sr < add_plz) ? sr : add_plz;
 // An effective subtraction of terms at least two places apart loses at most
@@ -1238,6 +1251,7 @@ always_ff @(posedge clk) begin
 		mx <= a_m;  ex <= a_e;
 		ex_p56  <= a_e + 14'sd56;
 		ex_m108 <= a_e - 14'sd108;
+		ex_m52  <= a_e - 14'sd52;
 		my <= c_m;  ey <= c_e;
 		mz <= b_m;  ez <= b_e;
 		s_p_f  <= s_prod;

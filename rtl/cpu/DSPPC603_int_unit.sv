@@ -45,6 +45,7 @@ module DSPPC603_int_unit
 	output logic [31:0] sum,         // the ALU's adder alone (a + b): a memory access's effective address,
 	                                 // ahead of the result mux that the rotator feeds too
 	output logic        ca_out,      // new XER[CA], for instructions that set it
+	output logic        ca_add, ca_imm,   // ... the adder's, and an immediate-count shift's
 	output logic        ov_out,      // new XER[OV], for instructions with OE
 	output logic [3:0]  cr_out,      // CR field: LT GT EQ SO
 	output logic        cmp_lts,     // the ALU's compare, signed and unsigned at once (traps)
@@ -81,6 +82,8 @@ DSPPC603_alu alu
 	.result (alu_result),
 	.sum    (sum),
 	.ca_out (alu_ca),
+	.ca_add (ca_add),
+	.ca_imm (ca_imm),
 	.ov_out (alu_ov),
 	.lt     (alu_lt),
 	.gt     (alu_gt),

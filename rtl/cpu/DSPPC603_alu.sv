@@ -18,6 +18,7 @@ module DSPPC603_alu
 	output logic [31:0] result,
 	output logic [31:0] sum,         // the adder's sum on its own: the effective address of a memory access
 	output logic        ca_out,
+	output logic        ca_add, ca_imm,   // ... the adder's, and srawi's (the count SH whatever sh_reg says)
 	output logic        ov_out,
 	output logic        lt,          // compare results, A against B, signed or not as ctl says
 	output logic        gt,
@@ -215,6 +216,8 @@ endfunction
 
 // ---- result ----------------------------------------------------------------
 assign sum = add_sum[31:0];
+assign ca_add = add_sum[32];
+assign ca_imm = a[31] & (|(a & ~(32'hFFFFFFFF << ctl.sh)));
 
 assign log_o  = log_res;
 assign rot_o  = rot_res;

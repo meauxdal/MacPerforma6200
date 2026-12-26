@@ -871,11 +871,25 @@ wire itt_match = pred_hold ? itt_hit_q :
                  itt_read_valid & (itt_ram_idx == itt_idx_f) & (itt_tag_ram == pc_f[ITT_BITS+2 +: 8]);
 wire itt_use = (ITT_BITS != 0) & btb_itt & itt_match;
 
-wire [31:0] btb_destination = itt_use ? {itt_tgt_q, 2'b00} :
-                              (btb_is_return & ~btb_itt & (ras_read_count != 4'd0)) ?
-                              ras_read_target : {btb_target, 2'b00};
+// Where the fetch goes if a way hits, made for each way from its own row,
+// and if none does: the tag compares only choose among three (75 MHz). The
+// BTB's and ITT's next rows are made the same way, below.
 // (a folded conditional branch not taken continues after it)
-wire [31:0] pred_pc = btb_taken ? btb_destination : btb_hit_cf ? (pc_f + 32'd8) : (pc_f + 32'd4);
+wire [31:0] pc_f4 = pc_f + 32'd4;
+wire [31:0] pc_f8 = pc_f + 32'd8;
+logic [1:0] pred_w_itt, pred_w_ras, pred_w_taken, pred_w_cf;
+logic [1:0][29:0] pred_w_tgt;
+assign pred_w_itt   = {2{itt_match & (ITT_BITS != 0)}} & {btb_meta_q1.itt, btb_meta_q0.itt};
+assign pred_w_ras   = {2{ras_read_count != 4'd0}} & {btb_meta_q1.ret & ~btb_meta_q1.itt, btb_meta_q0.ret & ~btb_meta_q0.itt};
+assign pred_w_taken = {btb_meta_q1.count[1], btb_meta_q0.count[1]};
+assign pred_w_cf    = {btb_meta_q1.cf, btb_meta_q0.cf};
+assign pred_w_tgt   = {btb_target_q1, btb_target_q0};
+logic [1:0][31:0] pred_w_pc;
+always_comb
+	for (int w = 0; w < 2; w++)
+		pred_w_pc[w] = ~pred_w_taken[w] ? (pred_w_cf[w] ? pc_f8 : pc_f4) :
+		               pred_w_itt[w] ? {itt_tgt_q, 2'b00} : pred_w_ras[w] ? ras_read_target : {pred_w_tgt[w], 2'b00};
+wire [31:0] pred_pc = btb_hit0 ? pred_w_pc[0] : btb_hit1 ? pred_w_pc[1] : pc_f4;
 
 // written from EX (below)
 logic                btb_we;
@@ -1030,21 +1044,26 @@ wire [31:0] pc_next = reset ? reset_pc : redir ? redir_pc : fetch_go ? pred_pc :
 wire ahead_go = if_req;
 always_ff @(posedge clk) pred_hold <= ahead_go & ~fetch_go & ~redir & ~reset;
 wire [31:0] pc_ahead = ahead_go ? pred_pc : pc_f;
-wire [31:0] pc_f4 = pc_f + 32'd4;
-wire [31:0] pc_f8 = pc_f + 32'd8;
-wire        pred_ras = btb_is_return & ~btb_itt & (ras_read_count != 4'd0);
-wire [BTB_SET_BITS-1:0] btb_dest_idx = itt_use ? btb_index({itt_tgt_q, 2'b00}) :
-                                       pred_ras ? btb_index(ras_read_target) :
-                                       btb_hit0 ? btb_index({btb_target_q0, 2'b00}) : btb_index({btb_target_q1, 2'b00});
-assign btb_pred_idx = btb_taken ? btb_dest_idx : btb_hit_cf ? btb_index(pc_f8) : btb_index(pc_f4);
-assign btb_ahead_idx = ahead_go ? btb_pred_idx : btb_idx;
+logic [1:0][BTB_SET_BITS-1:0] pred_w_idx;
+logic [1:0][11:0] pred_w_ittx;
+wire [BTB_SET_BITS-1:0] pred_n_idx = ahead_go ? btb_index(pc_f4) : btb_idx;
+assign btb_ahead_idx = btb_hit0 ? pred_w_idx[0] : btb_hit1 ? pred_w_idx[1] : pred_n_idx;
+assign btb_pred_idx = btb_ahead_idx;      // (used where ahead_go is set)
 // (the history is folded into every candidate, from registers, before the
 // choice behind the BTB's compare: 2026-10-13, at 110 MHz)
 wire [11:0] itt_hm = itt_spec_h & 12'((ITT_N - 1));
-wire [11:0] itt_dest_x = itt_use ? (itt_tgt_q[11:0] ^ itt_hm) : pred_ras ? (ras_read_target[13:2] ^ itt_hm) :
-                         btb_hit0 ? (btb_target_q0[11:0] ^ itt_hm) : (btb_target_q1[11:0] ^ itt_hm);
-wire [11:0] itt_pred_x = btb_taken ? itt_dest_x : btb_hit_cf ? (pc_f8[13:2] ^ itt_hm) : (pc_f4[13:2] ^ itt_hm);
-assign itt_ridx = (ahead_go ? itt_pred_x : (pc_f[13:2] ^ itt_hm)) & 12'((ITT_N - 1));
+always_comb
+	for (int w = 0; w < 2; w++) begin
+		pred_w_idx[w]  = ~ahead_go ? btb_idx :
+		                 ~pred_w_taken[w] ? (pred_w_cf[w] ? btb_index(pc_f8) : btb_index(pc_f4)) :
+		                 pred_w_itt[w] ? btb_index({itt_tgt_q, 2'b00}) : pred_w_ras[w] ? btb_index(ras_read_target) :
+		                 btb_index({pred_w_tgt[w], 2'b00});
+		pred_w_ittx[w] = (~ahead_go ? pc_f[13:2] :
+		                  ~pred_w_taken[w] ? (pred_w_cf[w] ? pc_f8[13:2] : pc_f4[13:2]) :
+		                  pred_w_itt[w] ? itt_tgt_q[11:0] : pred_w_ras[w] ? ras_read_target[13:2] : pred_w_tgt[w][11:0]) ^ itt_hm;
+	end
+wire [11:0] pred_n_ittx = (ahead_go ? pc_f4[13:2] : pc_f[13:2]) ^ itt_hm;
+assign itt_ridx = (btb_hit0 ? pred_w_ittx[0] : btb_hit1 ? pred_w_ittx[1] : pred_n_ittx) & 12'((ITT_N - 1));
 /* synthesis translate_off */
 always_ff @(posedge clk)
 	if (~reset & ((btb_ahead_idx != btb_index(pc_ahead)) | (itt_ridx != ((pc_ahead[13:2] ^ itt_spec_h) & 12'((ITT_N - 1))))))
@@ -1133,8 +1152,14 @@ logic id_wait_xer;
 // registered decode (75 MHz: the decoder was in front of the sequencer,
 // the forwarding selects and EX's registers). A fetch that faulted decodes
 // as nothing.
+// (its fields cleared behind the register, not in front of it)
+dec_t id_dec_q;
 always_ff @(posedge clk)
-	if (fetch_deliver) id_dec <= fetch_word.isi ? '0 : fetch_dec;
+	if (fetch_deliver) begin
+		id_dec_q       <= fetch_dec;
+		id_dec_q.valid <= fetch_dec.valid & ~fetch_word.isi;
+	end
+assign id_dec = id_dec_q.valid ? id_dec_q : '0;
 /* synthesis translate_off */
 dec_t id_dec_c;
 DSPPC603_decode decode (.insn (id_insn), .dec (id_dec_c));
@@ -1142,7 +1167,7 @@ always_ff @(posedge clk)
 	if (~reset & id_valid & ~id_isi & (id_dec != id_dec_c))
 		$fatal(1, "ID's registered decode differs from its instruction's");
 /* synthesis translate_on */
-DSPPC603_decode fetch_decode (.insn(fetch_word.insn), .dec(fetch_dec));
+DSPPC603_decode #(.CLEAR (1'b0)) fetch_decode (.insn(fetch_word.insn), .dec(fetch_dec));
 wire fetch_completion_simple = fetch_dec.valid & (fetch_dec.unit == UNIT_ALU) &
     (fetch_dec.seq == SEQ_NONE) & fetch_dec.rd_wr & ~fetch_dec.rc_rd &
     ~fetch_dec.priv & ~fetch_dec.fp_use & ~fetch_dec.trap &
@@ -1935,6 +1960,7 @@ logic        int_rot_imm_zero, int_rot_imm_neg;
 logic [31:0] ex_mask_i_q, ex_mask_rot_q;    // the immediate rotate forms' masks, registered with the operation (below)
 logic [31:0] int_sum;                      // the adder alone: the effective address
 logic        int_ca;
+logic        int_ca_add, int_ca_imm;       // the adder's, and an immediate srawi's
 logic        int_ov;
 logic [3:0]  int_cr;
 logic [3:0]  int_cr_flat;                 // ... and the pipeline's own, flat (below)
@@ -1967,6 +1993,8 @@ DSPPC603_int_unit int_unit
 	.result     (int_result),
 	.sum        (int_sum),
 	.ca_out     (int_ca),
+	.ca_add     (int_ca_add),
+	.ca_imm     (int_ca_imm),
 	.ov_out     (int_ov),
 	.cr_out     (int_cr),
 	.cmp_lts    (int_lts),
@@ -1986,6 +2014,14 @@ DSPPC603_int_unit int_unit
 	.alu_rot_imm_zero (int_rot_imm_zero),
 	.alu_rot_imm_neg (int_rot_imm_neg)
 );
+
+// (the carry of what takes one cycle, without the variable shift's)
+wire int_ca_now = (ex_dec.ic.alu_op == ALU_ROT) ? int_ca_imm : int_ca_add;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_leave & ~ex_abort & is_int & ex_dec.ca_wr & ((ex_rot_chk_q ? rot_ca_q : int_ca_now) != int_ca))
+		$fatal(1, "the carry from its parts differs from the unit's");
+/* synthesis translate_on */
 
 // ---- floating-point unit ---------------------------------------------------
 wire is_fpu = exq.is_fpu;
@@ -2106,12 +2142,13 @@ wire  slow_chk = ex_valid & exq.slow;
 // path through the rotator and the 32-bit zero test ends at a register, not
 // at CR (the 66 MHz work, 2026-10-24; the operands held in EX keep their
 // values: WB's forward is captured into ex_a/ex_b/ex_c)
-logic ex_rot_chk_q, rot_held;
+// (sraw by a register too, for its carry)
+logic ex_rot_chk_q, rot_held, rot_ca_q;
 logic [31:0] rot_res_q;
 wire  rot_chk = ex_valid & ex_rot_chk_q;
 /* synthesis translate_off */
 always_ff @(posedge clk) begin
-	if (~reset & ex_valid & (ex_rot_chk_q != ((ex_dec.unit == UNIT_ALU) & (ex_dec.ic.alu_op == ALU_ROT) & ex_dec.ic.sh_reg & ex_dec.cr_wr)))
+	if (~reset & ex_valid & (ex_rot_chk_q != ((ex_dec.unit == UNIT_ALU) & (ex_dec.ic.alu_op == ALU_ROT) & ex_dec.ic.sh_reg & (ex_dec.cr_wr | ex_dec.ca_wr))))
 		$fatal(1, "the registered register-count record-form decode differs");
 	if (~reset & rot_chk & rot_held & ex_done & (rot_res_q != int_rot))
 		$fatal(1, "the held rotator result differs from the rotator's");
@@ -2736,7 +2773,7 @@ always_comb begin
 		if (ex_dec.cr_wr)    cr_next    = cr_insert(cr, ex_dec.cr_fld, fpu_cmp ? fpu_cr : fpu_fpscr_ex[31:28]);
 	end
 	else if (is_int) begin
-		if (ex_dec.ca_wr) xer_next[29] = int_ca;
+		if (ex_dec.ca_wr) xer_next[29] = ex_rot_chk_q ? rot_ca_q : int_ca_now;
 		if (ex_dec.ov_wr) begin
 			xer_next[30] = int_ov;
 			xer_next[31] = xer[31] | int_ov;
@@ -3050,6 +3087,7 @@ always_ff @(posedge clk) begin
 	if (ex_leave | id_to_ex | reset) rot_held <= 1'b0;
 	else if (rot_chk & ~ex_stall_ops) rot_held <= 1'b1;
 	if (rot_chk & ~rot_held) rot_res_q <= int_rot;
+	rot_ca_q <= int_ca;
 	if (ex_leave | id_to_ex | reset) ea_held <= 1'b0;
 	else if (ea_wait & ~ex_stall_ops) ea_held <= 1'b1;
 end
@@ -3068,7 +3106,7 @@ always_ff @(posedge clk) begin
 		ex_x_spr_q   <= id_x_spr;
 		ex_spr_sel   <= spr_sel_of(id_spr_n);
 		ex_rs        <= (seq_nop | seq_cr_op) ? '0 : rs_of(id_dec);
-		ex_rot_chk_q <= ~(seq_nop | seq_cr_op) & (id_dec.unit == UNIT_ALU) & (id_dec.ic.alu_op == ALU_ROT) & id_dec.ic.sh_reg & id_dec.cr_wr;
+		ex_rot_chk_q <= ~(seq_nop | seq_cr_op) & (id_dec.unit == UNIT_ALU) & (id_dec.ic.alu_op == ALU_ROT) & id_dec.ic.sh_reg & (id_dec.cr_wr | id_dec.ca_wr);
 		ex_mask_i_q   <= id_rot_sr ? id_mask_sr : id_mask_rl;
 		ex_mask_rot_q <= id_rot_sr ? id_mask_sr_rot : id_mask_rl_rot;
 		ex_ill   <= ~id_dec.valid;
