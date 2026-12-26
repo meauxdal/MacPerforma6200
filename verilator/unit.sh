@@ -11,6 +11,7 @@ declare -A sources=(
     [tb_capella]="rtl/machine/capella.sv"
     [tb_primetime]="rtl/machine/primetime.sv $io"
     [tb_sdram]="rtl/sdram.sv"
+    [tb_l2_cache]="rtl/machine/l2_cache.sv"
     [tb_dfac2_i2c]="rtl/machine/dfac2_i2c.sv"
 )
 run() {

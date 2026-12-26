@@ -1,4 +1,5 @@
 rtl/machine/capella.sv
+rtl/machine/l2_cache.sv
 rtl/machine/dfac2_i2c.sv
 rtl/machine/cuda_link.sv
 rtl/machine/primetime.sv

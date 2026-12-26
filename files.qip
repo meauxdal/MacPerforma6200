@@ -17,6 +17,7 @@ set_global_assignment -name QIP_FILE rtl/cpu/DSPPC603.qip
 
 # The machine: the simulator's list, rtl/machine/machine.f
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/machine/capella.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/machine/l2_cache.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/machine/dfac2_i2c.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/machine/cuda_link.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/machine/primetime.sv

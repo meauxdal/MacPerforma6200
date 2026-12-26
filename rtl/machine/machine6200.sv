@@ -98,22 +98,26 @@ module machine6200 #(
         end else begin
             if (!dk_req) dk_ack <= 1'b0;
             if (dk_owns) begin
-                if (mem_ack) begin
+                if (c_ack) begin
                     dk_owns <= 1'b0;
                     dk_ack <= 1'b1;
-                    dk_rdata <= dk_addr[0] ? mem_rdata[15:0] : mem_rdata[31:16];
+                    dk_rdata <= dk_addr[0] ? c_rdata[15:0] : c_rdata[31:16];
                 end
             end else if (dk_req && !dk_ack && !b_req)
                 dk_owns <= 1'b1;
         end
     end
-    assign mem_req = dk_owns || b_req;
-    assign mem_we = dk_owns ? dk_we : b_we;
-    assign mem_line = !dk_owns && b_line;
-    assign mem_addr = dk_owns ? {6'b000011, dk_addr[19:1]} : b_addr;
-    assign mem_be = !dk_owns ? b_be : dk_addr[0] ? 4'b0011 : 4'b1100;
-    assign mem_wdata = {b_wdata[255:32], dk_owns ? {2{dk_wdata}} : b_wdata[31:0]};
-    assign b_ack = mem_ack && !dk_owns;
+    logic        c_ack;
+    logic [255:0] c_rdata;
+    assign b_ack = c_ack && !dk_owns;
+    l2_cache l2 (
+        .clk, .reset(reset || power_reset),
+        .req(dk_owns || b_req), .we(dk_owns ? dk_we : b_we), .line(!dk_owns && b_line),
+        .addr(dk_owns ? {6'b000011, dk_addr[19:1]} : b_addr),
+        .be(!dk_owns ? b_be : dk_addr[0] ? 4'b0011 : 4'b1100),
+        .wdata({b_wdata[255:32], dk_owns ? {2{dk_wdata}} : b_wdata[31:0]}),
+        .ack(c_ack), .rdata(c_rdata),
+        .mem_req, .mem_we, .mem_line, .mem_addr, .mem_be, .mem_wdata, .mem_ack, .mem_rdata);
 
     logic        swim_stb, swim_rw, fd_hdsel, c16_en, c32_en;
     logic [2:0]  swim_rs;
@@ -135,7 +139,7 @@ module machine6200 #(
     perf6200 #(.CLK_HZ(CLK_HZ), .CUDA_ROM(CUDA_ROM)) board (
         .clk, .power_reset, .hold_reset, .reset, .ram_size,
         .mem_req(b_req), .mem_we(b_we), .mem_line(b_line), .mem_addr(b_addr), .mem_be(b_be),
-        .mem_wdata(b_wdata), .mem_ack(b_ack), .mem_rdata,
+        .mem_wdata(b_wdata), .mem_ack(b_ack), .mem_rdata(c_rdata),
         .vram_req, .vram_vin, .vram_addr, .vram_ack, .vram_rdata,
         .bus_valid, .bus_we, .bus_addr, .bus_wdata, .bus_be,
         .ext_selected(video_selected || disk_selected),
