@@ -738,11 +738,27 @@ wire [3:0] ras_read_count = ras_recover ? ras_ccount : ras_scount;
 // selects the target, it is not in front of the reads)
 wire [2:0] ras_ctop = ras_cptr - 3'd1;
 wire [2:0] ras_stop = ras_sptr - 3'd1;
+// (75 MHz: each stack's top is kept in a register, its next value chosen by
+// the push or pop among three made beforehand, so that no 8:1 choice is in
+// front of the BTB's address; checked against the arrays below)
+logic [31:0] ras_ctop_q, ras_stop_q;
+wire [2:0] ras_cund = ras_cptr - 3'd2;     // the entry below each top
+wire [2:0] ras_sund = ras_sptr - 3'd2;
+wire [31:0] ras_commit_under = (ras_commit_write & (ras_commit_write_ptr == ras_cund)) ?
+                              ras_commit_write_data : ras_committed[ras_cund];
+wire [31:0] ras_spec_under = (ras_spec_write & (ras_spec_write_ptr == ras_sund)) ?
+                            ras_spec_write_data : ras_speculative[ras_sund];
+wire [31:0] ras_read_target = ras_recover ? ras_ctop_q : ras_stop_q;
+/* synthesis translate_off */
 wire [31:0] ras_commit_target = (ras_commit_write & (ras_commit_write_ptr == ras_ctop)) ?
                                ras_commit_write_data : ras_committed[ras_ctop];
 wire [31:0] ras_spec_target = (ras_spec_write & (ras_spec_write_ptr == ras_stop)) ?
                              ras_spec_write_data : ras_speculative[ras_stop];
-wire [31:0] ras_read_target = ras_recover ? ras_commit_target : ras_spec_target;
+always_ff @(posedge clk)
+	if (~reset & (((ras_ccount != 4'd0) & (ras_ctop_q != ras_commit_target)) |
+	              (~ras_recover & (ras_scount != 4'd0) & (ras_stop_q != ras_spec_target))))
+		$fatal(1, "a return stack's registered top differs from its array");
+/* synthesis translate_on */
 
 wire [BTB_SET_BITS-1:0] btb_idx = btb_index(pc_f);
 // A redirect reads the set of its own target, so the first fetch there is
@@ -956,6 +972,9 @@ always_ff @(posedge clk) begin
 	ras_commit_write <= ras_push;
 	ras_commit_write_ptr <= ras_cptr;
 	ras_commit_write_data <= ex_pc + 32'd4;
+	if (ras_push)     ras_ctop_q <= ex_pc + 32'd4;
+	else if (ras_pop) ras_ctop_q <= ras_commit_under;
+	ras_stop_q <= ras_read_target;
 	ras_spec_write <= fetch_go & btb_taken & btb_is_call;
 	ras_spec_write_ptr <= ras_read_ptr;
 	ras_spec_write_data <= pc_f + 32'd4;
@@ -980,10 +999,12 @@ always_ff @(posedge clk) begin
 	ras_scount <= ras_read_count;
 	if (fetch_go & btb_taken) begin
 		if (btb_is_call) begin
+			ras_stop_q <= pc_f + 32'd4;
 			ras_sptr <= ras_read_ptr + 3'd1;
 			if (ras_read_count != 4'd8) ras_scount <= ras_read_count + 4'd1;
 		end
 		else if (btb_is_return & ~btb_itt & (ras_read_count != 4'd0)) begin
+			ras_stop_q <= ras_recover ? ras_commit_under : ras_spec_under;
 			ras_sptr <= ras_read_ptr - 3'd1;
 			ras_scount <= ras_read_count - 4'd1;
 		end
@@ -1498,7 +1519,8 @@ assign completion_pop = (completion_older_count != 4'd0) &
 // (from the decodes, not the pushes: while EX holds an FP operation that
 // may leave into the queue, no admission from ID is made, so the pushed
 // entry is then EX's)
-wire [6:0] completion_push_rd = ex_fp_elig ? {2'b10, ex_dec.frd} : {1'b0, id_uop.rd};
+wire completion_from_ex = (COMPLETION_ALU == 0) | ex_fp_elig;
+wire [6:0] completion_push_rd = completion_from_ex ? {2'b10, ex_dec.frd} : {1'b0, id_uop.rd};
 // the pop's clear of the older writers' bitmap (the latest older writer of
 // the register pops: no older entry writes it now)
 wire [31:0] cq_pop_clear = (completion_pop & completion_queue[completion_head].fp & completion_latest_older[completion_head]) ?
@@ -1542,11 +1564,11 @@ always_ff @(posedge clk) begin
 		completion_exec_ctl <= id_uop.ic;
 	end
 	if (completion_push) begin
-		completion_queue[completion_tail].pc <= ex_fp_elig ? ex_pc : id_pc;
-		completion_queue[completion_tail].insn <= ex_fp_elig ? ex_insn : id_insn;
+		completion_queue[completion_tail].pc <= completion_from_ex ? ex_pc : id_pc;
+		completion_queue[completion_tail].insn <= completion_from_ex ? ex_insn : id_insn;
 		completion_queue[completion_tail].rd <= completion_push_rd;
 		completion_queue[completion_tail].fp <= completion_push_ex;
-		completion_queue[completion_tail].rc <= ex_fp_elig ? ex_dec.cr_wr : id_uop.cr_wr;
+		completion_queue[completion_tail].rc <= completion_from_ex ? ex_dec.cr_wr : id_uop.cr_wr;
 		completion_fp_pend[completion_tail] <= completion_push_ex;
 		completion_tail <= completion_tail + 3'd1;
 		for (int n = 0; n < 8; n++)
