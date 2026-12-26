@@ -170,7 +170,7 @@ logic [WAYS-1:0] l_tag_we, l_data_we, wr_tag_we, wr_data_we;
 logic [7:0]      l_wwe, wr_wwe;
 logic [IDXW-1:0]      wr_idx_q;
 tag_t            l_tag_wd, wr_tag_wd;
-logic [255:0]    l_data_wd, wr_data_wd;
+logic [255:0]    l_data_wd, wr_data_wd;     // (simulation only: what the pending write should be)
 logic            l_dzero, l_dwide;     // l_data_wd is zero (dcbz); ... has a wide store's second word
 
 always_ff @(posedge clk) begin
@@ -746,7 +746,9 @@ always_comb begin
 		data_wwe = wr_wwe;
 		wr_idx   = wr_idx_q;
 		tag_wd   = wr_tag_wd;
-		data_wd  = wr_data_wd;
+		// (the stored word everywhere, a wide store's second in its place)
+		for (int j = 0; j < 8; j++)
+			data_wd[32*j +: 32] = (pending_dwide & (3'(j) == 3'd6 - pending_wword)) ? pending_wn : pending_st;
 	end
 end
 
@@ -757,7 +759,9 @@ always_ff @(posedge clk) begin
 	wr_wwe     <= l_wwe;
 	wr_idx_q   <= r_idx;
 	wr_tag_wd  <= l_tag_wd;
+/* synthesis translate_off */
 	wr_data_wd <= l_data_wd;
+/* synthesis translate_on */
 	// the words of it that the read made at this edge wants (l_data_wd is
 	// the stored word in every position, but a wide store's second word in
 	// the next, or all zero), so that a forwarded word is not picked out of
@@ -770,6 +774,8 @@ end
 
 /* synthesis translate_off */
 always_ff @(posedge clk) begin
+	if (~reset & wr_pend & (|wr_data_we) & (data_wd != wr_data_wd))
+		$fatal(1, "the pending write's line differs from its words");
 	if (~reset & look)
 		for (int w = 0; w < WAYS; w++) begin
 			if (forward_pending & wr_data_we[w] & wr_wwe[word_bit] &

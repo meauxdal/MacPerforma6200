@@ -50,8 +50,6 @@ module DSPPC603_mmu
 	input  logic        msr_ir,
 	input  logic        msr_dr,
 	input  logic        msr_pr,
-	input  logic        msr_ir_d,             // what MSR[IR] and [PR] are written with at this edge
-	input  logic        msr_pr_d,
 	input  logic [15:0][31:0] bat,            // SPR 528-543: IBAT0U, IBAT0L, ... DBAT3U, DBAT3L
 	input  logic        ibat_write,           // one cycle: an IBAT is written at this edge
 	input  logic [15:0][31:0] sr,
@@ -440,16 +438,16 @@ end
 // when it is fresh (i_ready), so the fetch address's multiplexers are not
 // in front of the BAT compares; with translation off the address is used
 // as it is. MSR[IR,PR] and the IBATs come from copies kept here (the CPU's
-// registers are far from the compares): MSR's written with the value MSR
-// takes, so it never lags; the IBATs' lag a cycle, which i_stale covers
-// (ibat_write).
+// registers are far from the compares): they lag a cycle, in which nothing is
+// fetched after MSR changes (redir_far) and which i_stale covers for the
+// IBATs (ibat_write).
 logic             i_ir_q, i_pr_q;
 logic [7:0][31:0] ibat_q;
 always_ff @(posedge clk) begin
-	i_ir_q <= msr_ir_d;
-	i_pr_q <= msr_pr_d;
+	i_ir_q <= msr_ir;
+	i_pr_q <= msr_pr;
 /* synthesis translate_off */
-	if (~reset & ((i_ir_q != msr_ir) | (i_pr_q != msr_pr)))
+	if (~reset & i_req & ((i_ir_q != msr_ir) | (i_pr_q != msr_pr)))
 		$fatal(1, "the MMU's copy of MSR[IR,PR] differs from MSR");
 /* synthesis translate_on */
 	ibat_q <= bat[7:0];
@@ -471,7 +469,7 @@ always_ff @(posedge clk) begin
 	ixl_page_q  <= i_page_q;
 	ixl_valid_q <= ~reset & (i_sr_seg == i_page_q[19:16]) & ~i_stale & ~i_tlb_collision &
 	               ~(w_we & w_side) & ~tlbie & ~sr_changed & ~ibat_write &
-	               (msr_ir_d == i_ir_q) & (msr_pr_d == i_pr_q);
+	               (msr_ir == i_ir_q) & (msr_pr == i_pr_q);
 end
 wire i_xl_fresh = ixl_valid_q & (ixl_page_q == i_addr[31:12]);
 // with translation off the address is used as it is (ixl_q may be stale then)
@@ -494,11 +492,27 @@ always_ff @(posedge clk)
 // Resolve a page from the registered read-ahead address. The fresh-page
 // check qualifies installation, so neither the EA adder nor forwarding
 // feeds the BAT permission/physical-page datapath in this cycle.
+// (whether each BAT is valid in this mode is a register: MSR and the BATs
+// change only with a redirect, cycles before the next access)
+logic [3:0]       dbat_v;
+logic [7:0][31:0] dbat_m;
+always_ff @(posedge clk)
+	for (int n = 0; n < 4; n++) dbat_v[n] <= msr_pr ? bat[8 + 2*n][0] : bat[8 + 2*n][1];
+always_comb begin
+	dbat_m = bat[15:8];
+	for (int n = 0; n < 4; n++) dbat_m[2*n][1:0] = {2{dbat_v[n]}};
+end
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & d_install & (translate(msr_dr, 1'b0, 1'b1, 1'b0, msr_pr, {d_page_q, 12'd0}, bat[15:8], d_sr_q,
+	                                    dtlb_valid[d_page_q[TLB_BITS-1:0]], dtlb_q) != d_lookup_store))
+		$fatal(1, "the data BATs' registered validity is stale");
+/* synthesis translate_on */
 assign d_lookup_load = translate(msr_dr, 1'b0, 1'b0, 1'b0, msr_pr,
-                                {d_page_q, 12'd0}, bat[15:8], d_sr_q,
+                                {d_page_q, 12'd0}, dbat_m, d_sr_q,
                                 dtlb_valid[d_page_q[TLB_BITS-1:0]], dtlb_q);
 assign d_lookup_store = translate(msr_dr, 1'b0, 1'b1, 1'b0, msr_pr,
-                                 {d_page_q, 12'd0}, bat[15:8], d_sr_q,
+                                 {d_page_q, 12'd0}, dbat_m, d_sr_q,
                                  dtlb_valid[d_page_q[TLB_BITS-1:0]], dtlb_q);
 always_comb begin
 	dxl = d_we ? d_hit_store : d_hit_load;

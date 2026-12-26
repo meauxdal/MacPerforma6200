@@ -31,7 +31,6 @@ module DSPPC603_alu
 	                                 // shifts (a under a mask of the count: the 66 MHz work, 2026-10-24)
 	output logic [31:0] log_o,       // each operation's own result, for a flat choice outside (sum is the adder's)
 	output logic [31:0] rot_o,
-	output logic [31:0] rot_raw_o, rot_mask_o, rot_fill_o,   // rot_o's parts: raw & mask | fill
 	input  logic [31:0] mask_imm,    // the immediate forms' mask and the mask rotated by the count, registered
 	input  logic [31:0] mask_rot_imm, // with the operation by the pipeline (from the instruction's bits in ID)
 	output logic        rot_imm_zero, // the rotator's result's zero and sign with the immediate count (SH),
@@ -238,15 +237,6 @@ assign ca_imm = a[31] & (|(a & ~(32'hFFFFFFFF << ctl.sh)));
 
 assign log_o  = log_res;
 assign rot_o  = rot_res;
-assign rot_raw_o  = rot;
-// (the mask of a shift by a register, from the register alone: the pipeline has
-// the others' registered)
-logic [31:0] rot_mask_b;
-always_comb
-	for (int i = 0; i < 32; i++)
-		rot_mask_b[i] = rot_right ? (b[5:0] <= 6'(31 - i)) : (b[5:0] <= 6'(i));
-assign rot_mask_o = rot_mask_b;
-assign rot_fill_o = rot_fill;
 assign clz_o  = {26'd0, clz32(a)};
 assign exts_o = ctl.ext_byte ? {{24{a[7]}}, a[7:0]} : {{16{a[15]}}, a[15:0]};
 

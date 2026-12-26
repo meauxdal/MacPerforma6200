@@ -54,7 +54,6 @@ module DSPPC603_int_unit
 	// each operation's own result (sum is the adder's): the pipeline chooses
 	// flat among them with selects registered with the operation, instead
 	// of behind the choice result makes here
-	output logic [31:0] alu_rot_raw, alu_rot_mask, alu_rot_fill,   // alu_rot is raw & mask | fill
 	output logic [31:0] alu_log, alu_rot, alu_clz, alu_exts, mul_hi, mul_lo, div_q,
 	output logic        alu_rot_zero,               // ... and the rotator's result's zero, found fast for the shifts
 	output logic        alu_rot_imm_zero, alu_rot_imm_neg   // ... and the rotator's result's zero and sign with the immediate count
@@ -95,9 +94,6 @@ DSPPC603_alu alu
 	.rot_zero (alu_rot_zero),
 	.log_o  (alu_log),
 	.rot_o  (alu_rot),
-	.rot_raw_o  (alu_rot_raw),
-	.rot_mask_o (alu_rot_mask),
-	.rot_fill_o (alu_rot_fill),
 	.rot_imm_zero (alu_rot_imm_zero),
 	.rot_imm_neg (alu_rot_imm_neg),
 	.clz_o  (alu_clz),

@@ -359,7 +359,6 @@ typedef struct packed {
 	logic fsys;             // writes FPSCR without the FPU
 	logic sync;
 	logic simple;           // an FP move or select
-	logic shreg;            // a shift by a register (not rlwnm): its mask is made in EX
 	logic elig;             // may leave into the completion queue, MSR and x_pre permitting
 	logic pass;             // may leave before the FP operations queued ahead of it (ex_go)
 	logic bad;              // drops the instruction whatever it does: a failed fetch, illegal, privileged, FP off
@@ -1602,7 +1601,6 @@ DSPPC603_alu completion_alu
 	.mask_imm (32'd0), .mask_rot_imm (32'd0),
 	.result (completion_result),
 	/* verilator lint_off PINCONNECTEMPTY */
-	.rot_raw_o (), .rot_mask_o (), .rot_fill_o (),
 	.sum (), .ca_out (), .ov_out (), .lt (), .gt (), .eq (), .lt_s (), .lt_u (), .zero (), .neg (), .rot_zero (), .rot_imm_zero (), .rot_imm_neg (),
 	.log_o (), .rot_o (), .clz_o (), .exts_o ()
 	/* verilator lint_on PINCONNECTEMPTY */
@@ -1845,7 +1843,6 @@ function automatic exq_t exq_of(input dec_t d);   // (d: ID's operation; the res
 	exq_of.use_b  = d.rb_rd & ~d.b_imm;
 	exq_of.slow   = d.trap | (d.str_bytes != 7'd0) | srin_of(d);
 	exq_of.fsys   = d.fpscr_wr & (d.unit != UNIT_FPU);
-	exq_of.shreg  = d.ic.sh_reg & (d.ic.rot_op != ROT_RLWINM);
 	exq_of.sync   = (id_insn[31:26] == 6'd31) & (id_insn[10:1] == 10'd598);
 	exq_of.simple = (d.unit == UNIT_FPU) & fp_simple_of(d.fc.op);
 	exq_of.elig   = (d.unit == UNIT_FPU) & ~fp_simple_of(d.fc.op) & d.frd_wr & ~id_seq_miss & ~id_fold & ~id_cf &
@@ -2037,7 +2034,6 @@ wire is_int = exq.is_int;
 
 logic        int_resp;
 logic [31:0] int_result;
-logic [31:0] int_rot_raw, int_rot_mask, int_rot_fill;      // int_rot's parts
 logic [31:0] int_log, int_rot, int_clz, int_exts, int_mul_hi, int_mul_lo, int_div_q;
 logic        int_rot_zero;              // (unused since the two-cycle record forms below)
 logic        int_rot_imm_zero, int_rot_imm_neg;
@@ -2086,9 +2082,6 @@ DSPPC603_int_unit int_unit
 	.cmp_eq     (int_eq),
 	.alu_log    (int_log),
 	.alu_rot    (int_rot),
-	.alu_rot_raw  (int_rot_raw),
-	.alu_rot_mask (int_rot_mask),
-	.alu_rot_fill (int_rot_fill),
 	.alu_clz    (int_clz),
 	.alu_exts   (int_exts),
 	.mul_hi     (int_mul_hi),
@@ -2226,19 +2219,17 @@ logic slow_held, trap_hit_q;
 // (mfsrin and mtsrin too: their segment register's number, from rB, is
 // then a register, not the forwarded operand in front of the result)
 wire  slow_chk = ex_valid & exq.slow;
-// A record-form rotate or shift by a register count (slw., srw., sraw., rlwnm.:
-// rare) takes a second cycle: the first registers the rotator's result
-// (rot_res_q), the second commits CR0 from it, so that a forwarded count's
-// path through the rotator and the 32-bit zero test ends at a register, not
-// at CR (the 66 MHz work, 2026-10-24; the operands held in EX keep their
-// values: WB's forward is captured into ex_a/ex_b/ex_c)
-// (sraw by a register too, for its carry)
+// A rotate or shift by a register count (slw, srw, sraw, rlwnm) takes a second
+// cycle: the first registers the rotator's result and carry (rot_res_q), the
+// second commits them, so that no forwarded count goes through the rotator to
+// a result or a flag. An immediate count is in the instruction: its rotate
+// (ex_rot_imm) has the count registered.
 logic ex_rot_chk_q, rot_held, rot_ca_q;
 logic [31:0] rot_res_q;
 wire  rot_chk = ex_valid & ex_rot_chk_q;
 /* synthesis translate_off */
 always_ff @(posedge clk) begin
-	if (~reset & ex_valid & (ex_rot_chk_q != ((ex_dec.unit == UNIT_ALU) & (ex_dec.ic.alu_op == ALU_ROT) & ex_dec.ic.sh_reg & (ex_dec.cr_wr | ex_dec.ca_wr))))
+	if (~reset & ex_valid & (ex_rot_chk_q != ((ex_dec.unit == UNIT_ALU) & (ex_dec.ic.alu_op == ALU_ROT) & ex_dec.ic.sh_reg)))
 		$fatal(1, "the registered register-count record-form decode differs");
 	if (~reset & rot_chk & rot_held & ex_done & (rot_res_q != int_rot))
 		$fatal(1, "the held rotator result differs from the rotator's");
@@ -2824,12 +2815,6 @@ wire [31:0] ecx_dsisr = 32'h00100000 | (ex_dec.mem_wr ? 32'h02000000 : 32'd0);
 wire [31:0] msr_exc = (msr & 32'h00011040) | {31'd0, msr[16]};
 // ... and a machine check clears ME as well
 wire        x_mchk  = irq_mchk | (x_isi & ~irq_ext & ~irq_dec & ex_isi_info[18]);
-// what msr is written with at this edge (the MMU keeps its own copy of
-// IR and PR from it): the writes below, in their order of precedence
-wire [31:0] msr_d = reset ? 32'h00000040 :
-                    mem_fault ? msr_exc :
-                    (ex_leave & ex_exc) ? msr_exc :
-                    (ex_leave & ~ex_abort) ? msr_next : msr;
 
 // ---- the reservation ---------------------------------------------------------
 // Set when lwarx's load completes, cleared when stwcx.'s store completes,
@@ -3010,9 +2995,26 @@ wire [31:0] int_flat = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) |
 // (the rotator, the slowest, meets the rest in the last level)
 // (a shift by a register that takes two cycles gives the result registered in
 // the first; what an immediate one fills in comes from its registered mask)
+logic [4:0]  ex_rot_n_q;                   // to the left: srawi's from the other side
+logic [31:0] ex_rot_4, ex_rot_16, ex_rot_imm;
+always_comb begin
+	case (ex_rot_n_q[1:0])
+		2'd0: ex_rot_4 = op_a;
+		2'd1: ex_rot_4 = {op_a[30:0], op_a[31]};
+		2'd2: ex_rot_4 = {op_a[29:0], op_a[31:30]};
+		2'd3: ex_rot_4 = {op_a[28:0], op_a[31:29]};
+	endcase
+	case (ex_rot_n_q[3:2])
+		2'd0: ex_rot_16 = ex_rot_4;
+		2'd1: ex_rot_16 = {ex_rot_4[27:0], ex_rot_4[31:28]};
+		2'd2: ex_rot_16 = {ex_rot_4[23:0], ex_rot_4[31:24]};
+		2'd3: ex_rot_16 = {ex_rot_4[19:0], ex_rot_4[31:20]};
+	endcase
+	ex_rot_imm = ex_rot_n_q[4] ? {ex_rot_16[15:0], ex_rot_16[31:16]} : ex_rot_16;
+end
 wire [31:0] ex_rot_rest = ex_rot_chk_q ? rot_res_q :
                           (((ex_dec.ic.rot_op == ROT_RLWIMI) ? op_b : {32{(ex_dec.ic.rot_op == ROT_SRAW) & op_a[31]}}) & ~ex_mask_i_q);
-(* keep = "true" *) wire [31:0] ex_rot_sel = {32{~completion_pop & ~ex_rot_chk_q}} & (exq.shreg ? int_rot_mask : ex_mask_i_q) & {32{ex_rs[8]}};
+(* keep = "true" *) wire [31:0] ex_rot_sel = ex_mask_i_q & {32{~completion_pop & ~ex_rot_chk_q & ex_rs[8]}};
 (* keep = "true" *) wire [31:0] ex_res_rest = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) | ({32{ex_rs[8]}} & ex_rot_rest) |
                        ({32{ex_rs[9]}} & int_clz) | ({32{ex_rs[10]}} & int_exts) |
                        ({32{ex_rs[11]}} & int_mul_lo) | ({32{ex_rs[12]}} & int_mul_hi) | ({32{ex_rs[13]}} & int_div_q) |
@@ -3020,10 +3022,10 @@ wire [31:0] ex_rot_rest = ex_rot_chk_q ? rot_res_q :
 (* keep = "true" *) wire [31:0] mem_res_rest = completion_pop ? cq_h_value[31:0] : ex_res_rest;
 wire [63:0] mem_result_d = {completion_pop ? cq_h_value[63:32] :
                             ({32{ex_rs[5]}} & fpu_result[63:32]) | ({32{ex_rs[4]}} & 32'hFFF80000),
-                            mem_res_rest | (int_rot_raw & ex_rot_sel)};
+                            mem_res_rest | (ex_rot_imm & ex_rot_sel)};
 /* synthesis translate_off */
 wire [63:0] ex_result = {({32{ex_rs[5]}} & fpu_result[63:32]) | ({32{ex_rs[4]}} & 32'hFFF80000),
-                         ex_res_rest | (int_rot_raw & ex_rot_sel)};
+                         ex_res_rest | (ex_rot_imm & ex_rot_sel)};
 always_ff @(posedge clk)
 	if (~reset & mem_take & (mem_result_d != (completion_pop ? cq_h_value : ex_result)))
 		$fatal(1, "MEM's result differs from its source");
@@ -3261,7 +3263,8 @@ always_ff @(posedge clk) begin
 		ex_x_spr_q   <= id_x_spr;
 		ex_spr_sel   <= spr_sel_of(id_spr_n);
 		ex_rs        <= (seq_nop | seq_cr_op) ? '0 : rs_of(id_dec);
-		ex_rot_chk_q <= ~(seq_nop | seq_cr_op) & (id_dec.unit == UNIT_ALU) & (id_dec.ic.alu_op == ALU_ROT) & id_dec.ic.sh_reg & (id_dec.cr_wr | id_dec.ca_wr);
+		ex_rot_chk_q <= ~(seq_nop | seq_cr_op) & (id_dec.unit == UNIT_ALU) & (id_dec.ic.alu_op == ALU_ROT) & id_dec.ic.sh_reg;
+		ex_rot_n_q    <= id_rot_sr ? (5'd0 - id_dec.ic.sh) : id_dec.ic.sh;
 		ex_mask_i_q   <= id_rot_sr ? id_mask_sr : id_mask_rl;
 		ex_mask_rot_q <= id_rot_sr ? id_mask_sr_rot : id_mask_rl_rot;
 		ex_ill   <= ~id_dec.valid;
@@ -3508,6 +3511,7 @@ DSPPC603_mem_unit #(.WAYS (CACHE_WAYS)) mem_unit
 	.resp_miss   (mu_resp_miss),
 	.resp_fault  (mu_fault),
 	.rdata       (mu_rdata),
+	.rdata_w     (mu_rdata_w),
 	.rden        (mu_rden),
 	.dbus_req_dir (mu_req_dir),
 	.dbus_req_held (mu_req_held),
@@ -3578,8 +3582,6 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.msr_ir      (msr[MSR_IR]),
 	.msr_dr      (msr[MSR_DR]),
 	.msr_pr      (msr[MSR_PR]),
-	.msr_ir_d    (msr_d[MSR_IR]),
-	.msr_pr_d    (msr_d[MSR_PR]),
 	.bat         (bat),
 	.ibat_write  (bat_wq_v & ~bat_wq_idx[3]),
 	.sr          (sr),
@@ -3969,6 +3971,25 @@ end
 // (the result that is no load's data, chosen apart: the cache's word, the
 // late one, meets it in the last choice only)
 (* keep = "true" *) wire [63:0] wb_other = mo_valid ? {32'd0, mo_result} : mem_result;
+// (each way's word, placed and gated already, meets the tag compare's choice
+// and the other results in one level)
+wire wb_is_load = mo_valid ? mo_load : mem_load;
+(* keep = "true" *) wire [63:0] wb_other_g = wb_other & {64{~wb_is_load}};
+logic [CACHE_WAYS-1:0][63:0] mu_rdata_w;
+(* keep = "true" *) logic [CACHE_WAYS-1:0][63:0] wb_load_g;
+logic [63:0] wb_load_d;
+always_comb begin
+	wb_load_d = '0;
+	for (int w = 0; w < CACHE_WAYS; w++) begin
+		wb_load_g[w] = mu_rdata_w[w] & {64{wb_is_load}};
+		wb_load_d |= wb_load_g[w] & {64{dc_way_sel[w]}};
+	end
+end
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & mem_leave & ~mem_fault & ((wb_other_g | wb_load_d) != (wb_is_load ? mu_rdata : wb_other)))
+		$fatal(1, "WB's result differs from its source");
+/* synthesis translate_on */
 always_ff @(posedge clk) begin
 	wb_valid <= mem_leave & ~mem_fault;
 	// The payload loads every cycle: every reader qualifies it with wb_valid
@@ -3986,7 +4007,7 @@ always_ff @(posedge clk) begin
 		wb_fold_insn <= mo_valid ? mo_fold_insn : mem_fold_insn;
 		wb_rd     <= mo_valid ? mo_rd : mem_rd;
 		wb_rd_wr  <= mo_valid ? mo_rd_wr : mem_rd_wr;
-		wb_result <= (mo_valid ? mo_load : mem_load) ? mu_rdata : wb_other;
+		wb_result <= wb_other_g | wb_load_d;
 		wb_fsgl   <= mo_valid ? (mo_load & mo_fp & mo_fsgl) : (mem_load & mem_fp & mem_fsgl);
 		wb_fden_q <= (mo_valid ? (mo_load & mo_fp & mo_fsgl) : (mem_load & mem_fp & mem_fsgl)) & mu_rden;
 		wb_t_cr   <= mo_valid ? mo_t_cr : mem_t_cr;

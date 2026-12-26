@@ -62,6 +62,7 @@ module DSPPC603_mem_unit
 	output logic        resp_hit, resp_miss, // resp_valid if the cache's lookup hits (dbus_hit), if it misses
 	output logic        resp_fault,
 	output logic [63:0] rdata,       // value loaded (low word unless 8 bytes)
+	output logic [WAYS-1:0][63:0] rdata_w,  // rdata as each way would give it, dbus_way_sel choosing
 	output logic        rden,        // ... a word that is a denormal single (lfs: an aligned word, the cache's as it is)
 
 	output logic        dbus_req_dir, dbus_req_held, // dbus_req: this cycle's request passed through, or a descriptor's
@@ -291,6 +292,7 @@ always_comb begin
 		rden  |= dbus_way_sel[w] & (dbus_way_data[w][30:23] == 8'd0) & (dbus_way_data[w][22:0] != 23'd0);
 	end
 end
+assign rdata_w    = placed;
 assign resp_fault = dbus_rvalid & dbus_fault;
 assign resp_hit   = dbus_rv_hit  & (dbus_fault | ((state == S_RSP0) & (~two_words | dbus_rwide_hit)) | (state == S_RSP1));
 assign resp_miss  = dbus_rv_miss & (dbus_fault | ((state == S_RSP0) & ~two_words) | (state == S_RSP1));
