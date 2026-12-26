@@ -20,6 +20,7 @@ From the MPC603e User's Manual (`RetroDocs/apple/Motorola/MPC603EUM.pdf`, tables
 | fdiv / fdivs | 33 / 18 | 33 / 19 |
 | fmr, fneg, fabs, fsel | 3, one a cycle | 2, one every 2 |
 | fadd, fmul, fmadd | 3 (double multiplies 4), one a cycle (double multiplies one every 2) | 6, one a cycle |
+| Integer or load behind an unrelated FP operation | not held up | not held up (loops of both ran at 3.4 cycles an instruction, now 1.1) |
 
 ## Fits
 

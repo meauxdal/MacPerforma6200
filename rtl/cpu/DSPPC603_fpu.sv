@@ -473,12 +473,13 @@ logic [1:0] lzc_q;
 logic  shf_q;
 logic  fin_own;
 logic  flush_q;            // the flush, a cycle late
+logic  own_in;             // the operation in the unit is the requester's own: only that is flushed
 // (the requester's own answer may wait for it, but then nothing is behind it:
 // the requester asks for nothing more meanwhile)
 wire   hold  = (|lzc_q) | shf_q;
 /* synthesis translate_off */
 always_ff @(posedge clk)
-	if (~reset & ~flush_q & fin_v & fin_own & (v_m | v_a | v_n | v_r | (fstate != F_IDLE)))
+	if (~reset & fin_v & fin_own & (v_m | v_a | v_n | v_r | (fstate != F_IDLE)))
 		$fatal(1, "an FP operation is behind the requester's own");
 /* synthesis translate_on */
 wire   empty = ~(v_m | v_a | v_n | v_r | fin_v);
@@ -1012,7 +1013,9 @@ wire op_compare = (ictl.op == FPU_CMPU) | (ictl.op == FPU_CMPO);
 // is under way.
 wire st1      = (fstate == F_MUL1) | (fstate == F_ALGN);
 wire front_ok = (fstate == F_IDLE) | (st1 & ~hold);
-assign req_ready = op_simple ? ((fstate == F_IDLE) & empty) : front_ok;
+// ... and so does any operation the requester waits for itself, which can then
+// be flushed with the whole unit
+assign req_ready = (op_simple | req_own) ? ((fstate == F_IDLE) & empty) : front_ok;
 wire take     = req_valid & req_ready;
 wire start    = take & ~op_simple;
 wire need_pre = (use_a & a_den) | (use_b & b_den) | (use_c & c_den);
@@ -1369,7 +1372,10 @@ always_ff @(posedge clk) begin
 	// is empty in the cycle after a redirect, so the killed operation's one
 	// more cycle is not seen, and no request comes; the 66 MHz work, 2026-10-24)
 	flush_q <= flush & ~reset;
-	if (reset | flush_q) begin
+	if (take & req_own & ~req_simple) own_in <= 1'b1;
+	else if ((fin_v & resp_ready) | flush_q) own_in <= 1'b0;
+	if (reset | (flush_q & own_in)) begin
+		own_in   <= 1'b0;
 		fstate   <= F_IDLE;
 		sp_check <= 1'b0;
 		spx_v    <= 1'b0;

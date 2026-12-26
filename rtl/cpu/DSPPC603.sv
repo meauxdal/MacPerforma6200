@@ -352,6 +352,7 @@ typedef struct packed {
 	logic simple;           // an FP move or select
 	logic shreg;            // a shift by a register (not rlwnm): its mask is made in EX
 	logic elig;             // may leave into the completion queue, MSR and x_pre permitting
+	logic pass;             // may leave before the FP operations queued ahead of it (ex_go)
 	logic bad;              // drops the instruction whatever it does: a failed fetch, illegal, privileged, FP off
 	logic tmiss;            // the fetch did not go to a bc's or b's target
 } exq_t;
@@ -407,7 +408,7 @@ logic [7:0] completion_fp_pend;          // the entry's FP result has not arrive
 // EX's operation (ID's admission waits for them) and older (EX's operands
 // wait for the pop); a 32:1 choice instead of eight compares in EX's stall
 logic [31:0] cq_fpr_o;
-logic [2:0]  ex_fdep;           // ... and EX's operation's dependency on it, per FP operand (a, b, c)
+logic [3:0]  ex_fdep;           // ... and EX's operation's dependency on it, per FP operand (a, b, c)
 logic [2:0] completion_head, completion_tail;
 logic [3:0] completion_count;
 logic [3:0] completion_older_count;
@@ -423,6 +424,13 @@ logic [31:0] completion_exec_a, completion_exec_b;
 int_ctl_t completion_exec_ctl;
 logic [31:0] completion_result;
 wire ex_order_ready = (completion_older_count == 4'd0);
+// Whether EX's operation may leave with FP operations still queued before it.
+// Those can no longer fault or be cancelled (FP traps are off for them), so an
+// operation that neither reads nor writes what they will write need not wait:
+// exq.pass excludes the FPSCR's readers and writers, cq_rc_pend all of CR1's,
+// and an FP register is a dependency (ex_fdep). The queue has MEM first.
+logic cq_rc_pend;
+wire  ex_go;
 
 // MEM
 logic        mem_valid;
@@ -571,10 +579,11 @@ always_ff @(posedge clk)
 	if (~reset & ex_valid & ~x_pre & is_int & ((~ex_stall & int_unit_done) != int_resp))
 		$fatal(1, "the integer unit's registered done differs from its response");
 /* synthesis translate_on */
-wire ex_ready  = ~ex_valid | (ex_regular_done & mem_room & ex_order_ready) | completion_push_ex;
+assign ex_go = ex_order_ready | (exq.pass & ~cq_rc_pend & ~completion_pop);
+wire ex_ready  = ~ex_valid | (ex_regular_done & mem_room & ex_go) | completion_push_ex;
 // EX's payload goes into MEM's newer slot (decided before the abort and
 // fault checks; mem_valid follows those), or a queued completion does
-wire mem_payload_take = ex_valid & ex_regular_done & mem_room & ex_order_ready;
+wire mem_payload_take = ex_valid & ex_regular_done & mem_room & ex_go;
 wire mem_take = mem_payload_take | completion_pop;
 
 // ---- the buses as the pipeline sees them: through the MMU -------------------
@@ -1495,14 +1504,10 @@ function automatic logic completion_fmatch(input logic [4:0] fr, input logic bef
 			completion_fmatch = 1'b1;
 endfunction
 // who the unit's next answers are for (fo_*: EX, or a queue slot)
-logic [7:0]  fo_ex;                      // the order of the unit's requests: 1 EX's, 0 a slot's
 logic [2:0]  fo_slot [8];
 logic [2:0]  fo_head, fo_tail;
 logic [3:0]  fo_count;
 logic        fpu_resp;                   // the unit's answer, and whom it goes to
-// (an answer with nothing in the order FIFO is a move's or select's, given
-// in its request's cycle, which the FIFO never sees: EX's)
-wire         fo_for_ex  = (fo_count == 4'd0) | fo_ex[fo_head];
 logic        fpu_resp_own;               // (EX's, as the unit has it: from its registers alone)
 wire         fpu_resp_ex = fpu_resp_own;
 // EX's operation with FP traps on commits a cycle after its answer comes: its
@@ -1521,11 +1526,8 @@ logic        fpu_resp_back;
 wire         fpu_resp_q  = fpu_resp_back & ~fpu_resp_own;
 /* synthesis translate_off */
 always_ff @(posedge clk)
-	if (~reset & ~fpu_flush_q & (fpu_resp_own != (fpu_resp & fo_for_ex)))
-		$fatal(1, "the FPU's owner of the answer differs from the order FIFO's");
-always_ff @(posedge clk)
-	if (~reset & (fpu_resp_q != (fpu_resp & ~fo_for_ex)))
-		$fatal(1, "the queue's FPU answer from the unit's state differs from the response");
+	if (~reset & fpu_resp_q & (fo_count == 4'd0))
+		$fatal(1, "the FPU answers a queued operation that is not in the order FIFO");
 /* synthesis translate_on */
 logic [63:0] fpu_result;
 logic        fpu_result_we;
@@ -1679,12 +1681,17 @@ always_ff @(posedge clk) begin
 				((n[2:0] == completion_tail) |
 				 (completion_latest_older[n] & ~(completion_pop & (n[2:0] == completion_head)) &
 				  (completion_queue[n].rd != completion_push_rd))) :
-				completion_latest_younger[n];
+				(completion_latest_younger[n] | (completion_latest_older[n] & ~(completion_pop & (n[2:0] == completion_head))));
 		completion_latest_younger <= '0;
 		// (no younger entry writes an FPR: only EX pushes FP operations)
-		cq_fpr_o <= completion_push_ex ? ((cq_fpr_o & ~cq_pop_clear) | (32'd1 << ex_dec.frd)) : '0;
+		cq_fpr_o <= completion_push_ex ? ((cq_fpr_o & ~cq_pop_clear) | (32'd1 << ex_dec.frd)) : (cq_fpr_o & ~cq_pop_clear);
 	end
-	if (reset | redir) begin
+	if (completion_push & completion_from_ex & ex_dec.cr_wr) cq_rc_pend <= 1'b1;
+	else if (completion_count == 4'd0) cq_rc_pend <= 1'b0;
+	// (a redirect leaves the queue alone: what is in it left EX before the
+	// operation that redirects, or MEM, and is only waiting for its result)
+	if (reset | (redir & (COMPLETION_ALU != 0))) begin
+		cq_rc_pend <= 1'b0;
 		completion_exec_valid <= 1'b0;
 		completion_fp_pend <= '0;
 		cq_fpr_o <= '0;
@@ -1819,6 +1826,9 @@ function automatic exq_t exq_of(input dec_t d);   // (d: ID's operation; the res
 	exq_of.simple = (d.unit == UNIT_FPU) & fp_simple_of(d.fc.op);
 	exq_of.elig   = (d.unit == UNIT_FPU) & ~fp_simple_of(d.fc.op) & d.frd_wr & ~id_seq_miss & ~id_fold & ~id_cf &
 	                id_first & id_last;
+	exq_of.pass   = pass_ok_of(d) & (d.unit != UNIT_FPU) & (d.resv == RESV_NONE) & (d.cop == CK_WORD) &
+	                ~((d.unit == UNIT_SYS) & ((d.sys == SYS_MFFS) | (d.sys == SYS_MTFSF) | (d.sys == SYS_MTFSFI) |
+	                                          (d.sys == SYS_MTFSB0) | (d.sys == SYS_MTFSB1) | (d.sys == SYS_MCRFS)));
 	exq_of.bad    = id_isi | ~id_dec.valid | id_x_spr | (d.priv & msr[MSR_PR]) | (d.fp_use & ~msr[MSR_FP]);
 	exq_of.tmiss  = id_cf ? ({id_cf_tgt, 2'b00} != id_pred) : ~sum_is(id_br_base, id_dec.imm, id_pred);
 endfunction
@@ -1954,25 +1964,27 @@ wire completion_dependency =
 // at this edge: its 32:1 choice was in front of ex_stall, so of ex_done,
 // ex_leave and redir; the 66 MHz work, 2026-10-24. The late signals only
 // choose among bits found from registers.)
-function automatic logic [2:0] fdep_of(input dec_t d, input logic push, input logic leave);
-	logic [2:0] cur, clr, pushed, rd;
-	logic [4:0] fr [3];
-	fr = '{2: d.fra, 1: d.frb, 0: d.frc};   // (bit 2 is a, as the flags below)
-	rd = {d.fra_rd, d.frb_rd, d.frc_rd};
-	for (int i = 0; i < 3; i++) begin
+// (bit 3 is a load's own FP register: its write must not pass an older one)
+function automatic logic [3:0] fdep_of(input dec_t d, input logic push, input logic leave);
+	logic [3:0] cur, clr, pushed, rd;
+	logic [4:0] fr [4];
+	fr = '{3: d.frd, 2: d.fra, 1: d.frb, 0: d.frc};   // (as the flags below)
+	rd = {d.frd_wr & (d.unit != UNIT_FPU), d.fra_rd, d.frb_rd, d.frc_rd};
+	for (int i = 0; i < 4; i++) begin
 		cur[i]    = cq_fpr_o[fr[i]];
 		clr[i]    = completion_pop & completion_queue[completion_head].fp & completion_latest_older[completion_head] &
 		            (completion_queue[completion_head].rd[4:0] == fr[i]);
 		pushed[i] = (fr[i] == ex_dec.frd);
 	end
-	fdep_of = rd & (leave ? ({3{push}} & ((cur & ~clr) | pushed)) : (cur & ~clr));
+	fdep_of = rd & ((cur & ~clr) | ({4{leave & push}} & pushed));
 endfunction
 always_ff @(posedge clk)
-	ex_fdep <= (reset | redir) ? 3'd0 :
+	ex_fdep <= reset ? 4'd0 :
 	           id_to_ex ? fdep_of(id_uop_f, completion_push_ex, ex_leave) : fdep_of(ex_dec, completion_push_ex, ex_leave);
 /* synthesis translate_off */
 always_ff @(posedge clk)
-	if (~reset & ex_valid & (ex_fdep != {ex_dec.fra_rd & cq_fpr_o[ex_dec.fra], ex_dec.frb_rd & cq_fpr_o[ex_dec.frb],
+	if (~reset & ex_valid & (ex_fdep != {ex_dec.frd_wr & ~is_fpu & cq_fpr_o[ex_dec.frd],
+	                                     ex_dec.fra_rd & cq_fpr_o[ex_dec.fra], ex_dec.frb_rd & cq_fpr_o[ex_dec.frb],
 	                                     ex_dec.frc_rd & cq_fpr_o[ex_dec.frc]}))
 		$fatal(1, "the registered FP dependency differs from the queue's bitmap");
 always_ff @(posedge clk)
@@ -2037,7 +2049,7 @@ DSPPC603_int_unit int_unit
 	.mask_rot_imm (ex_mask_rot_q),
 	.unit_done  (int_unit_done),
 	.resp_valid (int_resp),
-	.resp_ready (mem_room & ex_order_ready),
+	.resp_ready (mem_room & ex_go),
 	.result     (int_result),
 	.sum        (int_sum),
 	.ca_out     (int_ca),
@@ -2099,7 +2111,8 @@ wire fp_trap_on = msr[MSR_FE0] | msr[MSR_FE1];   // FP enabled exceptions trap
 logic ex_fpu_taken;
 logic fpu_req_simple;
 wire  ex_fpu_req = ex_valid & ~x_pre & ~ex_stall & is_fpu & ~ex_fpu_taken;
-wire  fpu_req    = ex_fpu_req;
+// (one that would be queued is not offered while the queue is full or MEM faults)
+wire  fpu_req    = ex_fpu_req & ~(ex_fp_elig & (completion_count[3] | mem_fault));
 wire  fpu_take   = fpu_req & fpu_ready & ~fpu_req_simple;
 wire  fpu_flush  = ex_flush | redir;     // (a misfetched FP operation leaving EX kills its successor in the unit)
 logic fpu_flush_q;                        // (the unit applies it a cycle later; its answer in that cycle goes nowhere)
@@ -2111,8 +2124,7 @@ always_ff @(posedge clk) fpu_flush_q <= fpu_flush & ~reset;
 // FPSCR effects and CR1 commit at the pop as an operation admitted from ID
 // does; everything behind it then runs in EX, in order with MEM.
 assign ex_fp_elig = (COMPLETION_QUEUE != 0) & ex_valid & exq.elig & ~fp_trap_on & ~x_pre;
-assign completion_push_ex = ex_fp_elig & ex_fpu_req & fpu_ready & ~fpu_req_simple &
-                            (completion_count < 4'd8) & ~mem_fault & ~reset;
+assign completion_push_ex = ex_fp_elig & fpu_req & fpu_ready & ~reset;
 wire fp_commit_ex = ex_fpu_taken | exq.simple;
 /* synthesis translate_off */
 always_ff @(posedge clk)
@@ -2120,7 +2132,7 @@ always_ff @(posedge clk)
 		$fatal(1, "EX's FP commit (taken or simple) differs from not leaving into the queue");
 /* synthesis translate_on */
 always_ff @(posedge clk) begin
-	if (ex_fpu_req & fpu_ready & ~fpu_req_simple) ex_fpu_taken <= 1'b1;
+	if (fpu_take) ex_fpu_taken <= 1'b1;
 	if (ex_leave | id_to_ex | fpu_flush | reset) ex_fpu_taken <= 1'b0;
 end
 // the operations the unit answers in their own cycle (as its decode has
@@ -2142,18 +2154,17 @@ always_ff @(posedge clk)
 wire fpu_resp_ready = fpu_resp_own ? (mem_room & ex_order_ready & ~fpu_fex_wait) : 1'b1;
 always_ff @(posedge clk) begin
 	// the order of the requests the unit took, for its answers
-	if (fpu_take) begin
-		fo_ex[fo_tail]   <= ~completion_push_ex;
+	if (completion_push_ex) begin
 		fo_slot[fo_tail] <= completion_tail;
 		fo_tail <= fo_tail + 3'd1;
 	end
-	if (fpu_resp & fpu_resp_ready & (fo_count != 4'd0)) fo_head <= fo_head + 3'd1;
-	case ({fpu_take, fpu_resp & fpu_resp_ready & (fo_count != 4'd0)})
+	if (fpu_resp_q) fo_head <= fo_head + 3'd1;
+	case ({completion_push_ex, fpu_resp_q})
 		2'b10: fo_count <= fo_count + 4'd1;
 		2'b01: fo_count <= fo_count - 4'd1;
 		default: ;
 	endcase
-	if (fpu_flush_q | reset) begin              // (a cycle late, as the unit's own: EX is empty meanwhile)
+	if (reset) begin
 		fo_head  <= 3'd0;
 		fo_tail  <= 3'd0;
 		fo_count <= 4'd0;
@@ -2161,9 +2172,7 @@ always_ff @(posedge clk) begin
 end
 /* synthesis translate_off */
 always_ff @(posedge clk) begin
-	if (~reset & ~fpu_flush_q & fpu_resp & (fo_count == 4'd0) & ~(ex_valid & is_fpu & fpu_req_simple & (x_pre | ex_fpu_req)))
-		$fatal(1, "the FPU answers with no request outstanding");
-	if (~reset & fpu_take & (fo_count == 4'd8)) $fatal(1, "more FPU requests outstanding than the order FIFO holds");
+	if (~reset & completion_push_ex & (fo_count == 4'd8)) $fatal(1, "more FPU requests outstanding than the order FIFO holds");
 	if (~reset & completion_push_ex & completion_push_alu) $fatal(1, "EX's FP operation pushed with an admission from ID");
 	if (~reset & completion_push_ex & (completion_latest_younger != 8'd0)) $fatal(1, "EX's FP operation pushed behind younger entries");
 end
@@ -2213,7 +2222,7 @@ DSPPC603_fpu #(.OPERAND_REG (FPU_OPERAND_REG)) fpu
 	.no_early   (fp_trap_on),
 	.req_valid  (fpu_req),
 	.req_ready  (fpu_ready),
-	.req_own    (~completion_push_ex),
+	.req_own    (~ex_fp_elig),
 	.req_simple (fpu_req_simple),
 	.ctl        (ex_dec.fc),
 	.a          (fop_a),
@@ -2299,7 +2308,7 @@ assign ex_done = x_pre | ex_regular_done | completion_push_ex;
 // These outer guards already qualify mu_valid. For a non-aborted memory
 // operation, mu_ready is therefore sufficient here; using mu_accept repeats
 // the same completion/backpressure guards in the EX-leave timing cone.
-assign ex_leave = ex_valid & ex_done & ((mem_room & ex_order_ready) | completion_push_ex) & ~mem_fault;
+assign ex_leave = ex_valid & ex_done & ((mem_room & ex_go) | completion_push_ex) & ~mem_fault;
 
 // ---- branch ----------------------------------------------------------------
 // (a folded conditional branch, ex_cf, is evaluated here as the
@@ -3143,7 +3152,7 @@ wire [63:0] ex_wdata  = ~ex_dec.mem_fp   ? {32'd0, op_c} :
 // guards, instead of the generic EX-leave mux feeding wide register banks.
 wire sys_reg_write = is_sys & ((ex_dec.sys == SYS_MTSR) | (ex_dec.sys == SYS_MTSPR));
 wire sys_write_commit = ex_valid & sys_reg_write & ~ex_stall & mem_room &
-                        ex_order_ready & ~mem_fault & ~ex_abort;
+                        ex_go & ~mem_fault & ~ex_abort;
 
 always_ff @(posedge clk) begin
 	fsys_fpscr_q <= fsys_fpscr;
@@ -3443,7 +3452,7 @@ DSPPC603_mem_unit #(.WAYS (CACHE_WAYS)) mem_unit
 );
 
 // (an access is of no unit: done when it is not stalled)
-assign mu_valid = ex_valid & ex_mem_access & ~ex_stall & ~ex_abort & mem_room & ex_order_ready & ~mem_fault;
+assign mu_valid = ex_valid & ex_mem_access & ~ex_stall & ~ex_abort & mem_room & ex_go & ~mem_fault;
 /* synthesis translate_off */
 always_ff @(posedge clk)
 	if (~reset & ex_valid & ex_mem_access & ~ex_abort & (ex_done == ex_stall))
@@ -3889,24 +3898,99 @@ always_ff @(posedge clk) begin
 	if (reset) wb_valid <= 1'b0;
 end
 
-assign trace_valid   = wb_valid;
-assign trace_last    = wb_last;
-assign trace_fold    = wb_last & wb_fold;
-assign trace_reg2_we  = wb_valid & wb_upd;
-assign trace_reg2_idx = wb_upd_ra;
-assign trace_reg2_val = wb_upd_val;
-assign trace_fold_insn = wb_fold_insn;
-assign trace_pc      = wb_pc;
-assign trace_insn    = wb_insn;
-assign trace_reg_we  = wb_rd_wr;
-assign trace_reg_idx = wb_rd;
-assign trace_reg_val = wb_value;
-assign trace_cr      = wb_t_cr;
-assign trace_xer     = wb_t_xer;
-assign trace_lr      = wb_t_lr;
-assign trace_ctr     = wb_t_ctr;
-assign trace_fpscr   = wb_t_fpscr;
-assign trace_msr     = wb_t_msr;
+// An operation that left EX before a queued FP operation ahead of it retires
+// before it too. The trace is in program order: in simulation each operation
+// is numbered as it leaves EX, and its record waits for the older ones'.
+typedef struct packed {
+	logic        last, fold, reg2_we, reg_we;
+	logic [5:0]  reg2_idx;
+	logic [31:0] reg2_val, fold_insn, pc, insn;
+	logic [6:0]  reg_idx;
+	logic [63:0] reg_val;
+	logic [31:0] cr, xer, lr, ctr, fpscr, msr;
+} trace_t;
+trace_t tr_wb, tr_out;
+logic   tr_out_v;
+assign tr_wb = '{wb_last, wb_last & wb_fold, wb_upd, wb_rd_wr, wb_upd_ra, wb_upd_val, wb_fold_insn, wb_pc, wb_insn,
+                 wb_rd, wb_value, wb_t_cr, wb_t_xer, wb_t_lr, wb_t_ctr, wb_t_fpscr, wb_t_msr};
+`ifdef VERILATOR
+logic [5:0] tq_ex, tq_mem, tq_mo, tq_wb, tq_out;       // the numbers
+logic [5:0] tq_queue [8];
+logic [1:0] tk_mem, tk_mo, tk_wb;                      // 1: does not touch FPSCR; 2: a queued FP operation; 3: it sets CR1 too
+trace_t     tr_buf [64];
+logic [1:0] tr_kind [64];
+logic [63:0] tr_have, tr_drop;
+always_ff @(posedge clk) begin
+	if (ex_leave & ~ex_abort) tq_ex <= tq_ex + 6'd1;
+	if (completion_push_ex) tq_queue[completion_tail] <= tq_ex;
+	if (mem_take) begin
+		tq_mo  <= tq_mem;
+		tk_mo  <= tk_mem;
+		tq_mem <= completion_pop ? tq_queue[completion_head] : tq_ex;
+		tk_mem <= completion_pop ? {1'b1, completion_queue[completion_head].rc} : {1'b0, exq.pass};
+	end
+	tq_wb <= mo_valid ? tq_mo : tq_mem;
+	tk_wb <= mo_valid ? tk_mo : tk_mem;
+	if (wb_valid) begin
+		if (tr_have[tq_wb]) $fatal(1, "an operation's trace overtaken by 64 others");
+		tr_buf[tq_wb]  <= tr_wb;
+		tr_kind[tq_wb] <= tk_wb;
+		tr_have[tq_wb] <= 1'b1;
+		tr_drop[tq_wb] <= 1'b0;
+	end
+	if (mem_fault) begin                    // MEM's operation, numbered, will not retire
+		tr_have[tq_mem] <= 1'b1;
+		tr_drop[tq_mem] <= 1'b1;
+	end
+	tr_out_v <= tr_have[tq_out] & ~tr_drop[tq_out];
+	if (tr_have[tq_out]) begin
+		tr_have[tq_out] <= 1'b0;
+		tq_out <= tq_out + 6'd1;
+		if (~tr_drop[tq_out]) begin
+			// (each status register as the operation left it, had the older
+			// ones been done: from the last record where its own cannot know)
+			tr_out <= tr_buf[tq_out];
+			if (tr_kind[tq_out] == 2'd1) tr_out.fpscr <= tr_out.fpscr;
+			if (tr_kind[tq_out][1]) begin
+				tr_out.cr  <= tr_out.cr;
+				if (tr_kind[tq_out][0]) tr_out.cr[27:24] <= tr_buf[tq_out].cr[27:24];
+				tr_out.xer <= tr_out.xer;
+				tr_out.lr  <= tr_out.lr;
+				tr_out.ctr <= tr_out.ctr;
+				tr_out.msr <= tr_out.msr;
+			end
+		end
+	end
+	if (reset) begin
+		tq_ex    <= 6'd0;
+		tq_out   <= 6'd0;
+		tr_have  <= '0;
+		tr_out_v <= 1'b0;
+		tr_out   <= '0;
+	end
+end
+`else
+assign tr_out   = tr_wb;
+assign tr_out_v = wb_valid;
+`endif
+assign trace_valid   = tr_out_v;
+assign trace_last    = tr_out.last;
+assign trace_fold    = tr_out.fold;
+assign trace_reg2_we  = tr_out_v & tr_out.reg2_we;
+assign trace_reg2_idx = tr_out.reg2_idx;
+assign trace_reg2_val = tr_out.reg2_val;
+assign trace_fold_insn = tr_out.fold_insn;
+assign trace_pc      = tr_out.pc;
+assign trace_insn    = tr_out.insn;
+assign trace_reg_we  = tr_out.reg_we;
+assign trace_reg_idx = tr_out.reg_idx;
+assign trace_reg_val = tr_out.reg_val;
+assign trace_cr      = tr_out.cr;
+assign trace_xer     = tr_out.xer;
+assign trace_lr      = tr_out.lr;
+assign trace_ctr     = tr_out.ctr;
+assign trace_fpscr   = tr_out.fpscr;
+assign trace_msr     = tr_out.msr;
 always_ff @(posedge clk) begin
 	trace_dreq  <= db_req & db_gnt & ~reset;
 	trace_dwe   <= db_we;
@@ -3943,7 +4027,7 @@ always_ff @(posedge clk) begin
 			$fatal(1, "system write commit differs from architectural EX commit");
 		if (id_to_ex & ex_valid & ~ex_leave & ~redir)
 			$fatal(1, "ID admission overwrote a live EX operation");
-		if (~ex_order_ready & mu_accept) $fatal(1, "memory access overtook queued result");
+		if (completion_pop & mu_accept) $fatal(1, "memory access entered MEM with a queued result");
 		if (completion_older_count > completion_count) $fatal(1, "completion queue order lost");
 		if (completion_exec_valid & (completion_count == 4'd0)) $fatal(1, "unreserved completion execution");
 	end

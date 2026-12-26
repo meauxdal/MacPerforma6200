@@ -68,7 +68,7 @@ always_ff @(posedge clk) begin
 end
 
 /* verilator lint_off PINCONNECTEMPTY */
-DSPPC603 cpu
+DSPPC603 #(.PERF (0)) cpu
 (
 	.clk           (clk),
 	.reset         (reset_q),
