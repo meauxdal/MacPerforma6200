@@ -84,14 +84,27 @@ More on A03: with "Floppy write" on, a folder made and named on the 1.44 MB flop
 
 **Build A06 (75 MHz, commit 7d69df2)** is the first at the real machine's clock. It starts to the Finder with all four drives and finishes the benchmarks. It misses setup by 2.290 ns at the worst corner, so it is a test build.
 
+**Build A11 (75 MHz, commit af51661)** starts to the Finder with the IDE and SCSI disks. The A-10 CD does not mount: as the Finder starts it reports "Disk initialization failed because the disk is locked!" without a key pressed. A09 shows the same notice; A03 started from that CD.
+
 ### The menu's reset
 
-A reset from the menu sometimes fails until the core is loaded again (hardware, 2026-12-26): the screen stays black while the OSD still works. It has not been reproduced in simulation. `system --resets FILE` (`verilator/system.cpp`) forks the running machine for each case and resets it there. What was tried on 1ccddab:
+A reset from the menu sometimes fails until the core is loaded again (hardware, 2026-12-26): the screen stays black while the OSD still works. It has not been reproduced in simulation, nor on purpose on hardware (below). `system --resets FILE` (`verilator/system.cpp`) forks the running machine for each case and resets it there. What was tried on 1ccddab:
 
 - **Cuda, which a menu reset does not restart, recovers.** 14 resets in the ROM's first 240 ms: at rest, inside six Cuda exchanges, and with the one-second packets or autopoll and a moving mouse switched on, as Mac OS does later. In all of them the ROM's exchanges with Cuda up to 235 ms after the reset were those of a cold start, apart from one dummy read of the shift register.
 - **Telling Cuda of the reset should not matter.** The LC 475 drives Cuda's `external_reset_n` with the machine's reset and this core ties it high, but by reading its code, firmware 341S0788 looks at that pin in its main loop only to skip an ADB resync (`$1117`). Its own restart of the Mac also clears its state (`$0F9B`).
 - **No control state is left over.** Every register was compared at the CPU's release after a cold start and after resets at 30, 90, 114.6 and 140 ms. What differs is data, clock dividers and the drives' idle values. The BATs are not cleared, but translation is off after a reset.
 
-Not covered: a reset with Mac OS running (its RAM, disk transfers under way, the video PLL, which the simulator does not have), and the timing misses of the test builds. PRAM also survives a reset but not a new load without a PRAM image, so "Clear PRAM and reset" on a machine that failed to come back tells whether its contents are the cause.
+**128 menu resets on hardware all came back** (2026-12-27, the living room MiSTer, 64 MB, copies of the IDE and SCSI disks, the A-10 CD). `scripts/reset_loop.py` presses the keys on the MiSTer and checks the frame buffer and the scaler's picture:
+
+| Build | Monitor | Resets | Failed |
+| --- | --- | --- | --- |
+| A09 | 13-inch | 39 | 0 |
+| A09 | 16-inch | 30 | 0 |
+| A10 | 13-inch | 31 | 0 |
+| A11 | 13-inch | 28 | 0 |
+
+They came at random moments from the ROM's start to the running Finder. At 16-inch every reset moves the dot clock's PLL to 30.24 MHz and back. The first 41 on A09 checked the frame buffer and that frames arrived, not the picture's contents. So neither Mac OS running, nor the PLL, nor A10's timing misses make it fail often on this machine. Still open: the build and the machine it was seen on, 16-inch on A10 and A11, a reset with a disk transfer known to be under way, and one after the machine has run for long.
+
+The simulation does not cover a reset with Mac OS running (its RAM, disk transfers under way, the video PLL, which the simulator does not have), or the timing misses of the test builds. PRAM also survives a reset but not a new load without a PRAM image, so "Clear PRAM and reset" on a machine that failed to come back tells whether its contents are the cause.
 
 A black screen with a working OSD does not say whether the Mac stopped or only its picture is missing, since the scaler shows the OSD without a picture from the core. Listen for the startup chime, and in the failed state read the frame buffer over SSH (1 MB of DDR3 at `28000000`): if the ROM has drawn there, the CPU runs and the fault is in the video path. By reading the code, two suspects look clean: Cuda's power-off command gives up when the power stays on and does not hold the Mac in reset, and the dot clock's change of rate waits for the one before it. A reset does change the rate, back to 30.24 MHz, whenever the Mac had set another.

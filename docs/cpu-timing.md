@@ -56,6 +56,7 @@ Built by `syn/core.sh`, seed 1. The slack is the worst setup slack of the machin
 | 90424db | 75 MHz | -2.810 | 658 endpoints at 100 C (344 at -40 C, worst -2.152). The grant below works: the memory unit's state fails only at -40 C, by 0.018, and `dcache.r_addr` by 0.469. The worst is now EX leaving: 447 of the 658 have their worst path from `mem_unit.cp` or `dcache.r_sure`. The floppy decoder is at -1.980 at -40 C. |
 | ebcaecf | 75 MHz | -2.005 | The best 75 MHz fit up to 02751ba: total negative slack -138.120, from -454.163. The 20 worst paths, -2.005 to -1.704, all go from the CR (`cr_q`, `cr0_nz`) to the branch target buffer's RAM addresses: the branch decision choosing the redirect's row. In all, 316 endpoints fail at 100 C and 191 at -40 C (worst -1.999); 117 of the 316 are those RAM addresses. Outside the CPU, the floppy's `tcnt` is at -0.384. |
 | 02751ba | 75 MHz | -2.837 | Worse overall: total negative slack -376.044, 672 endpoints at 100 C and 401 at -40 C (worst -2.662). The CR's paths, which this commit cut, now pass (`cr_q` +0.189). The worst is the fetch's own loop: the branch target buffer's collision compare (`fw_idx`, merged with `btb_lru_idx`, against `btb_read_idx`) through the hit to its RAM addresses, 262 endpoints from those registers against 7 in ebcaecf. |
+| 1ccddab | 75 MHz | -1.753 | Build A11, fitted at af51661 with the same RTL. The smallest worst miss at 75 MHz; total negative slack -147.333 (ebcaecf -138.120). 33,784 ALMs, 417 RAM blocks. The branch target buffer is gone from the 20 worst paths, -1.753 to -1.643: 18 go from `wb_result[1]`, `ea_wb_a` and `ea_wb_b` to the MMU's `D_FAULT` and to `itt_spec_h`, two from the FPU's `ez[0]` to `zal[80]`. 100 C only. |
 
 Families of the 75 MHz build, worst slack of each. The counts are the coordinator's and count paths, not endpoints:
 
@@ -112,7 +113,7 @@ In the fit of 02751ba the worst path starts at the branch target buffer's collis
 
 The compare existed because the RAMs were `no_rw_check`: a row read while it was written was undefined, so it was made to miss. The RAMs now give the row as it was, which is what a read one cycle earlier gives, and the compare and the forwarded row are gone. Quartus already builds 70 other RAMs of this design that way (`OLD_DATA`). Tag and target are written in the same cycle, so the old pair belongs together. A fold entry, which EX does not verify, ends by its epoch, and the hit still checks that as the row is used.
 
-The regression passes. Its cycle counts change by +0.003% in total: 37 of 77 runs are identical, the rest lie between -0.46% and +0.23%. The machine's first 500 ms in simulation are identical to 02751ba's, so no collision changes anything there. Not fitted yet, and the gain is not known: the rest of the loop, from the RAMs' tags through the same hit, stays. In the next fit, check that the map report gives `btb_meta*` and `btb_target*` as `OLD_DATA`.
+The regression passes. Its cycle counts change by +0.003% in total: 37 of 77 runs are identical, the rest lie between -0.46% and +0.23%. The machine's first 500 ms in simulation are identical to 02751ba's, so no collision changes anything there. In its fit the map report gives all four RAMs as `OLD_DATA`, and the loop is gone from the 20 worst paths. Those now start at the forwarded address, which is cut 1 below.
 
 ## The next cut
 
