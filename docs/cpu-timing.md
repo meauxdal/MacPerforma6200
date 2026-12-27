@@ -169,9 +169,24 @@ The Dec 27 13:13 fit of ab2a330 (seed 1, slow 1100 mV at 100 °C) reached 68.95 
 
 Simulation checks the wait, forwarded class and effective exponents against their previous definitions. The full regression output matches ab2a330 byte for byte, including cycles. Quartus 17 elaborates the CPU. The next fit should also check the paths into `wb_fden_q` and `wb_fp_match_q`.
 
+The Dec 27 13:52 fit of 649a437 (seed 1, slow 1100 mV at 100 °C) reached 65.66 MHz, −1.896 ns setup, −153.600 ns total, 348 failing endpoints and 34,065 ALMs. At −40 °C: −1.532 ns, −75.854 ns, 223 endpoints. The paths cut here pass: `wb_result` to `a_dist` by 0.708 ns and to `a_lost` by 0.985 ns. The worst from `wb_valid` misses by 0.219 ns. The new registers pass too, into `wb_fden_q` by 0.026 ns and `wb_fp_match_q` by 3.887 ns, out of them by 0.050 and 0.016 ns. The worst paths are in logic this change did not touch.
+
+## Landed words and HID0
+
+Three sources accounted for 209 of the 348 endpoint failures in that fit: `lz_q` (96, −1.069 ns), `hid0` (58, −1.026 ns to `ras_stop_q`) and `mem_unit.cp` (55, −1.896 ns to `landed_word_next`, 73% of it wiring).
+
+- **`landed_word` and `landed_word_next`.** Keep the pending store's word and a wide store's second for another cycle, and register only which of them the read wants. The read's address no longer picks a word out of the line.
+- **The next word's compares** (`pend_w1`, −1.393 ns; `pend_2nd1`, `landed_w1`). Compare the word read with the constant moved to the other side, so that no adder follows the address.
+- **HID0 in the data cache.** Take the enable with the request, as `r_sure` does. The instruction cache keeps the live bit.
+- **HID0 and dcbz.** Decide the alignment exception in ID. Whatever follows a write of HID0 is refetched, so HID0 cannot change under a dcbz in EX.
+
+The report did not show which way `hid0` reached `ras_stop_q`; both ways found by reading the code are cut. `lz_q` is not: its shift and the correction behind it have no cut that keeps the cycle count.
+
+The full regression output matches 649a437 byte for byte, including cycles. So do the machine's first 500 ms, bus trace and program counters alike. Simulation checks each new decision against the old one, and breaking the next-word select, the cache's enable or the dcbz decision on purpose stops the regression. Not through Quartus yet.
+
 ## The next cut
 
-Cut 1 is in 90424db. Cut 5 is implemented above. The list below records the original proposals in their estimated order of gain.
+Cut 1 is in 90424db. Cuts 3 and 5 are implemented above. The list below records the original proposals in their estimated order of gain.
 
 1. **The forwarded address (the hub).** `fq_a_wb & ~ea_held` is a gate with a fan-out of about 100 in front of every address bit. Register that select itself: its next value is ID's WB match as an operation enters EX, or EX's own match unless its operands are captured in this cycle. That should take a level and about 1.7 ns off every path that starts there.
 2. **The request into `dcache.r_v`.** Six levels follow the page matches. Give the cache the four matches, each already gated by its entry's ok, and make `r_v` one function: early terms, or a direct request it can take and any of the four.

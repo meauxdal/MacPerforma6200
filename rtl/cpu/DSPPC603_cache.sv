@@ -154,7 +154,6 @@ logic [2:0]   plru   [SETS];                // pseudo-LRU tree: [0] ways 01 vs 2
 logic [IDXW-1:0]   rd_idx;                       // the set read at this edge
 logic [2:0]   rd_word;                      // ... and the word (with the next: a wide access's)
 logic [1:0]   rd_even, rd_odd;              // the slots read in the even and odd RAMs
-wire  [2:0]   rd_word_next = rd_word + 3'd1;
 logic [WAYS-1:0] tag_we;
 logic [WAYS-1:0] data_we;
 logic [7:0]   data_wwe;                     // words of the line written (bit j: bits 32j+31 downward)
@@ -175,6 +174,9 @@ logic [IDXW-1:0]      wr_idx_q;
 tag_t            l_tag_wd, wr_tag_wd;
 logic [255:0]    l_data_wd, wr_data_wd;     // (simulation only: what the pending write should be)
 logic            l_dzero, l_dwide;     // l_data_wd is zero (dcbz); ... has a wide store's second word
+logic [31:0]     pending_st, pending_wn;    // the pending write's word, and a wide store's second
+logic            pending_dwide;
+logic [2:0]      pending_wword;             // its first word
 
 always_ff @(posedge clk) begin
 	for (int w = 0; w < WAYS; w++) begin
@@ -272,9 +274,15 @@ logic [7:0] landed_data_we [WAYS], landed_data_wq [WAYS];
 logic [IDXW-1:0] landed_idx;                  // the set written at the read's edge
 tag_t landed_tag;
 logic [255:0] landed_data;
-// the colliding write's words that the read wants (the word read and the
-// next), picked out at the read's edge, when the word read is known
-logic [31:0] landed_word, landed_word_next;
+// The colliding write's words that the read wants (the word read and the
+// next). A lookup can only meet the pending store's write, a fill's being a
+// cycle further back, so its two words are kept as they are and only which
+// of them is wanted is registered: the read's address does not pick a word
+// out of the line (75 MHz; checked below).
+logic [31:0] landed_st, landed_wn;
+logic        landed_2nd0, landed_2nd1;
+wire  [31:0] landed_word      = landed_2nd0 ? landed_wn : landed_st;
+wire  [31:0] landed_word_next = landed_2nd1 ? landed_wn : landed_st;
 // The set compares are made at the read's edge and registered: the set
 // read is then r_idx in the answer's cycle (checked below). Only the
 // address's untranslated set bits, from EX's adder, are in front of them;
@@ -289,8 +297,11 @@ always_ff @(posedge clk) begin
 	end
 	landed_tag <= tag_wd;
 	landed_data <= data_wd;
-	landed_word <= data_wd[255 - 32*rd_word -: 32];
-	landed_word_next <= data_wd[255 - 32*rd_word_next -: 32];
+	landed_st <= pending_st;
+	landed_wn <= pending_wn;
+	landed_2nd0 <= pending_dwide & (rd_word == pending_wword + 3'd1);
+	// (the next word is the second when the word read is the first)
+	landed_2nd1 <= pending_dwide & (rd_word == pending_wword);
 end
 logic landed_set;
 always_ff @(posedge clk) landed_set <= (rd_idx == wr_idx);
@@ -407,9 +418,19 @@ wire k_store = (r_kind == CK_STORE);
 wire k_inval = (r_kind == CK_INVAL);
 wire k_icbi  = (r_kind == CK_ICBI);
 
+// The enable as it was when the request was taken: HID0 does not change under
+// a data request, and its register is far from here (75 MHz; checked below).
+// The fetch's cache keeps the live one.
+logic r_en;
+wire  en_l = WRITABLE ? r_en : enable;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & look & (en_l != enable))
+		$fatal(1, "the cache's enable changed under a request");
+/* synthesis translate_on */
 // an uncached word: cache-inhibited, cache disabled, a miss with the cache
 // locked, or a store miss on a write-through page
-wire unc = k_word & (r_ci | ~enable | (lock & ~hit) | (WRITABLE & r_we & r_wt & ~hit));
+wire unc = k_word & (r_ci | ~en_l | (lock & ~hit) | (WRITABLE & r_we & r_wt & ~hit));
 
 way_t wsel;                                 // the way a line-zero takes
 assign wsel = hit ? hit_sel : victim;
@@ -469,19 +490,20 @@ wire [2:0] word_bit_next = 3'd7 - r_word_next;
 logic       pend_w0, pend_w1, landed_w0 [WAYS], landed_w1 [WAYS];   // the word read, and the next
 logic       pend_2nd0, pend_2nd1;                 // ... is the pending write's second word
 wire  [2:0] r_word_p1 = r_word + 3'd1;
+wire  [2:0] r_word_m1 = r_word - 3'd1;
+// (the next word's compares are made with the word read, the constant moved
+// to the other side: no adder between the address and them)
+wire  [7:0] data_wwe_next = {data_wwe[6:0], data_wwe[7]};
 always_ff @(posedge clk) begin
 	pend_w0   <= (rd_idx == r_idx) & (l_dzero | (rd_word == r_word) | (l_dwide & (rd_word == r_word_p1)));
-	pend_w1   <= (rd_idx == r_idx) & (l_dzero | (rd_word_next == r_word) | (l_dwide & (rd_word_next == r_word_p1)));
+	pend_w1   <= (rd_idx == r_idx) & (l_dzero | (rd_word == r_word_m1) | (l_dwide & (rd_word == r_word)));
 	pend_2nd0 <= l_dwide & ~l_dzero & (rd_word == r_word_p1);
-	pend_2nd1 <= l_dwide & ~l_dzero & (rd_word_next == r_word_p1);
+	pend_2nd1 <= l_dwide & ~l_dzero & (rd_word == r_word);
 	for (int w = 0; w < WAYS; w++) begin
 		landed_w0[w] <= data_we[w] & ~reset & (rd_idx == wr_idx) & data_wwe[3'd7 - rd_word];
-		landed_w1[w] <= data_we[w] & ~reset & (rd_idx == wr_idx) & data_wwe[3'd7 - rd_word_next];
+		landed_w1[w] <= data_we[w] & ~reset & (rd_idx == wr_idx) & data_wwe_next[3'd7 - rd_word];
 	end
 end
-logic [31:0] pending_st, pending_wn;
-logic        pending_dwide;
-logic [2:0]  pending_wword;              // the pending write's first word
 wire [31:0] pending_word      = pend_2nd0 ? pending_wn : pending_st;
 wire [31:0] pending_word_next = pend_2nd1 ? pending_wn : pending_st;
 /* synthesis translate_off */
@@ -530,11 +552,11 @@ always_comb for (int w = 0; w < WAYS; w++) dirty_w[w] = tag_q[w].dirty;
 wire dirty_hit = |(hit_w & dirty_w);
 // (what waits for a dirty bit besides the hit, dcbz and a dcbf or dcbst that
 // hits, is answered from the next state, S_UANS: 75 MHz)
-wire ans_hit  = k_word ? ((r_ci | ~enable) ? (r_we & ~post_v) :
+wire ans_hit  = k_word ? ((r_ci | ~en_l) ? (r_we & ~post_v) :
                           (WRITABLE & r_we & r_wt) ? (~post_v & ~wide_hit) : 1'b1) :
-                ~enable ? 1'b1 : ~(k_zero | k_flush | k_store | k_icbi);
-wire ans_miss = k_word ? (WRITABLE & r_we & ~post_v & (r_ci | ~enable | lock | r_wt)) :
-                ~enable ? 1'b1 : ~(k_zero | k_icbi);
+                ~en_l ? 1'b1 : ~(k_zero | k_flush | k_store | k_icbi);
+wire ans_miss = k_word ? (WRITABLE & r_we & ~post_v & (r_ci | ~en_l | lock | r_wt)) :
+                ~en_l ? 1'b1 : ~(k_zero | k_icbi);
 /* synthesis translate_off */
 always_ff @(posedge clk)
 	if (~reset & look & (ans_now != ans_now_c))
@@ -584,11 +606,11 @@ assign slow = (state != S_LOOK);
 // covers one word, the memory unit sends the second. (Never in a cycle
 // that takes the next request:
 // word_hit leaves these out.)
-wire post_take = WRITABLE & look & k_word & r_we & ~post_v & (unc | (enable & hit & r_wt & ~wide_hit));
+wire post_take = WRITABLE & look & k_word & r_we & ~post_v & (unc | (en_l & hit & r_wt & ~wide_hit));
 wire post_drv  = post_v & (state != S_UNC) & (state != S_WB) & (state != S_FILL);
 wire look_port = look & ~post_take &
                  (unc ? 1'b1 :
-                  enable & (k_word ? (hit ? (WRITABLE & r_we & r_wt) : 1'b1) :
+                  en_l & (k_word ? (hit ? (WRITABLE & r_we & r_wt) : 1'b1) :
                             k_zero ? (~hit & victim_dirty) :
                             ((k_flush | k_store) & hit & tag_q[hit_sel].dirty)));
 assign posted = post_v;
@@ -642,7 +664,7 @@ always_comb begin
 
 	S_LOOK: if (r_v) begin
 		if (unc) ans_now_c = post_take;                    // -> S_UNC, or posted (answered now)
-		else if (~enable) ans_now_c = 1'b1;                 // a cache instruction with the cache off
+		else if (~en_l) ans_now_c = 1'b1;                 // a cache instruction with the cache off
 		else if (k_word & hit) begin
 			ans_now_c = 1'b1;
 			ans_wide = wide_hit;
@@ -794,6 +816,9 @@ always_ff @(posedge clk) begin
 				$fatal(1, "forwarded pending next word differs");
 			if (landed_data_we[w][word_bit] & (landed_word != landed_data[255 - 32*r_word -: 32]))
 				$fatal(1, "forwarded colliding word differs");
+			if (landed_data_we[w][word_bit_next] & r_wide &
+			    (landed_word_next != landed_data[255 - 32*r_word_next -: 32]))
+				$fatal(1, "forwarded colliding next word differs");
 		end
 end
 /* synthesis translate_on */
@@ -834,6 +859,7 @@ always_ff @(posedge clk) begin
 		r_wide       <= wide;
 		r_ci         <= ci;
 		r_wt         <= wt;
+		r_en         <= enable;
 		r_sure       <= WRITABLE & ~payload_snoop & (kind == CK_WORD) & wide & (addr[4:2] != 3'd7) &
 		                page_wide & enable & ~lock;
 		r_wide_ok    <= ~payload_snoop & (kind == CK_WORD) & wide & (addr[4:2] != 3'd7) & ~ci & enable;
@@ -865,7 +891,7 @@ always_ff @(posedge clk) begin
 			state <= S_LOOK;
 		end
 		else if (unc) state <= S_UNC;
-		else if (~enable) state <= S_LOOK;
+		else if (~en_l) state <= S_LOOK;
 		else if (k_word & hit) begin
 			plru[r_idx] <= touch(tree, hit_sel);
 			state <= (WRITABLE & r_we & r_wt) ? S_UNC : S_LOOK;

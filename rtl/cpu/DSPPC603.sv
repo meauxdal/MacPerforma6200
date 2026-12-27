@@ -364,7 +364,8 @@ typedef struct packed {
 	logic bad;              // drops the instruction whatever it does: a failed fetch, illegal, privileged, FP off
 	logic tmiss;            // the fetch did not go to a bc's or b's target
 	logic word;             // an access that must be word-aligned (x_align_w)
-	logic zero;             // dcbz: check HID0 in EX
+	logic zero;             // dcbz
+	logic zero_bad;         // ... with the data cache disabled or locked
 	logic br_set, br_clear; // branch permitted for each value of the selected CR bit
 } exq_t;
 exq_t        exq;
@@ -1919,6 +1920,7 @@ function automatic exq_t exq_of(input dec_t d);   // (d: ID's operation; the res
 	exq_of.br_set   = (id_cf | (d.br != BR_NONE)) & (bo[4] | bo[3]);
 	exq_of.br_clear = (id_cf | (d.br != BR_NONE)) & (bo[4] | ~bo[3]);
 	exq_of.zero = (d.cop == CK_ZERO);
+	exq_of.zero_bad = (d.cop == CK_ZERO) & (~hid0[14] | hid0[12]);
 	exq_of.is_int = (d.unit == UNIT_ALU) | (d.unit == UNIT_MUL) | (d.unit == UNIT_DIV);
 	exq_of.is_fpu = (d.unit == UNIT_FPU);
 	exq_of.use_b  = d.rb_rd & ~d.b_imm;
@@ -2931,7 +2933,9 @@ always_ff @(posedge clk)
 // ... and dcbz takes an alignment exception while the data cache is
 // disabled or locked (HID0[DCE], HID0[DLOCK]); the same for a write-through
 // or cache-inhibited page is decided in MEM, where the page is known
-wire x_align_z = ex_zero & (~hid0[14] | hid0[12]);
+// (decided in ID: HID0's writer refetches what is behind it, so it cannot
+// change under a dcbz in EX; 75 MHz)
+wire x_align_z = exq.zero_bad;
 // (A string operation crossing a 4 KB boundary is no alignment exception on the
 // 603e, unlike the 604 (its manual, 2.3.4.3): it is performed in pieces, and a
 // DSI on the second page restarts it (603e manual 2.3.4.3.6, 4.5.6, 4.5.6.1.1).)
@@ -2963,6 +2967,9 @@ assign ex_exc = ex_exc_na | x_align_w;
 always_ff @(posedge clk)
 	if (~reset & ex_valid & (ex_zero != (ex_dec.cop == CK_ZERO)))
 		$fatal(1, "registered dcbz decode differs");
+always_ff @(posedge clk)
+	if (~reset & ex_valid & (x_align_z != (ex_zero & (~hid0[14] | hid0[12]))))
+		$fatal(1, "HID0 changed under a dcbz");
 always_ff @(posedge clk)
 	if (~reset & ex_leave & (ex_exc != (ex_abort | x_fpen)))
 		$fatal(1, "the exception without the address's part differs");
