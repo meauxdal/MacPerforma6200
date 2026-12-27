@@ -169,8 +169,9 @@ wire        a_snan = ka.snan, b_snan = kb.snan;
 wire [52:0] a_m = {~a_ez, ia[51:0]};
 wire [52:0] b_m = {~b_ez, ib[51:0]};
 wire [52:0] c_m = {~c_ez, ic[51:0]};
-wire signed [13:0] a_x = $signed({3'b000, a_ez ? 11'd1 : ia[62:52]});     // biased
-wire signed [13:0] b_x = $signed({3'b000, b_ez ? 11'd1 : ib[62:52]});
+// Only the low bit changes when a zero exponent is treated as one.
+wire signed [13:0] a_x = $signed({3'b000, ia[62:53], ia[52] | a_ez});     // biased
+wire signed [13:0] b_x = $signed({3'b000, ib[62:53], ib[52] | b_ez});
 wire signed [13:0] a_e = a_x - 14'sd1075;
 wire signed [13:0] b_e = b_x - 14'sd1075;
 wire signed [13:0] c_e = $signed({3'b000, c_ez ? 11'd1 : ic[62:52]}) - 14'sd1075;
@@ -1050,6 +1051,12 @@ wire front_ok = (fstate == F_IDLE) | (st1 & ~hold);
 assign req_ready = (op_simple | req_own) ? ((fstate == F_IDLE) & empty) : front_ok;
 wire take     = req_valid & req_ready;
 wire start    = take & ~op_simple;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & start & ((a_x != (a_ez ? 14'd1 : {3'b000, ia[62:52]})) |
+	                      (b_x != (b_ez ? 14'd1 : {3'b000, ib[62:52]}))))
+		$fatal(1, "the effective FP exponents differ");
+/* synthesis translate_on */
 wire need_pre = (use_a & a_den) | (use_b & b_den) | (use_c & c_den);
 wire sb_eff   = b_s ^ op_sub;                                             // sign frB contributes with
 wire s_prod   = a_s ^ c_s;

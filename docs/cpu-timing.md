@@ -158,7 +158,16 @@ Three sources accounted for 320 of the 407 endpoint failures in that fit.
 - **FPU completion** (192 from `fin_v`, −1.095 ns to SPRG). Register queue ownership alongside the answer. If the head is waiting for FP, the next answer belongs to it because the unit answers in order. Keep the slot FIFO for writing results that arrive before their entries can pop.
 - **Branch prediction** (52 from `cr_q`, −1.242 ns to BTB metadata). Decode both CR outcomes in ID, test CTR against one in EX and prepare both possible BTB read rows in parallel. The branch still sees the preceding operation's CR update.
 
-The full regression output matches bd16e7f byte for byte, including cycle counts. Simulation checks the new decisions against the previous expressions and Quartus 17 elaborates the CPU. Timing and area await a fit.
+The full regression output matches bd16e7f byte for byte, including cycle counts. Simulation checks the new decisions against the previous expressions and Quartus 17 elaborates the CPU.
+
+The Dec 27 13:13 fit of ab2a330 (seed 1, slow 1100 mV at 100 °C) reached 68.95 MHz, −1.170 ns setup, +0.253 ns CPU hold, −33.352 ns total setup slack, 114 failing endpoints and 34,238 ALMs. The worst paths into SRR0 and SPRG pass by 0.750 and 0.715 ns respectively. CR to BTB metadata passes by 1.380 ns.
+
+## Writeback and FP alignment
+
+- **`wb_valid`** started the worst path to 46 failing endpoints. The longest ran through EX stall, FP queue admission and redirect to `btb_live` (−1.170 ns). Register the denormal single flag only for a valid writeback and register the OR of the three FP source matches alongside the forwarding selects. EX waits when both flags are set, including when an instruction stays in EX.
+- **`wb_result`** accounted for 23 failures, 18 in FP alignment. Bit 18 went through a fraction test to `a_dist` (−1.030 ns) and `a_lost` (−1.000 ns). For a single with exponent zero, the registered denormal flag already distinguishes a value that widens to a normal double from zero. Use it for the exponent class. Treating a zero exponent as one in the alignment arithmetic changes only its low bit.
+
+Simulation checks the wait, forwarded class and effective exponents against their previous definitions. The full regression output matches ab2a330 byte for byte, including cycles. Quartus 17 elaborates the CPU. The next fit should also check the paths into `wb_fden_q` and `wb_fp_match_q`.
 
 ## The next cut
 

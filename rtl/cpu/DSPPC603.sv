@@ -522,10 +522,10 @@ wire [63:0] wb_fwd   = wb_fsgl ? fp_single_to_double_nd(wb_result[31:0]) : wb_re
 // (the loaded word's test, from the memory unit beside its byte placement,
 // registered with it: not a compare of wb_result in front of ex_stall)
 logic       wb_fden_q;
-wire        wb_fden  = wb_fden_q;
+logic       wb_fp_match_q;
 /* synthesis translate_off */
 always_ff @(posedge clk)
-	if (~reset & wb_valid & (wb_fden_q != (wb_fsgl & (wb_result[30:23] == 8'd0) & (wb_result[22:0] != 23'd0))))
+	if (~reset & (wb_fden_q != (wb_valid & wb_fsgl & (wb_result[30:23] == 8'd0) & (wb_result[22:0] != 23'd0))))
 		$fatal(1, "the registered denormal single flag differs");
 /* synthesis translate_on */
 
@@ -2025,7 +2025,17 @@ wire [63:0] fop_c = ffc_mem ? mem_result : ffc_wb ? wb_fwd : ex_fc;
 // from the single's own fields, so the conversion is not in front of them
 // (MEM's result forwarded to an FP operation is never a load's: ex_stall)
 fp_cls_t wb_cls, mem_cls, fcls_a, fcls_b, fcls_c;
-assign wb_cls  = wb_fsgl ? fp_classify_single(wb_result[31:0]) : fp_classify(wb_result);
+// A single with exponent zero widens to zero or a normalised denormal.
+// Use the registered distinction for alignment, skipping the fraction test.
+always_comb begin
+	wb_cls = wb_fsgl ? fp_classify_single(wb_result[31:0]) : fp_classify(wb_result);
+	if (wb_fsgl) wb_cls.ez = (wb_result[30:23] == 8'd0) & ~wb_fden_q;
+end
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & wb_valid & wb_fsgl & (wb_cls != fp_classify_single(wb_result[31:0])))
+		$fatal(1, "the forwarded single's class differs");
+/* synthesis translate_on */
 assign mem_cls = fp_classify(mem_result);
 assign fcls_a  = ffa_mem ? mem_cls : ffa_wb ? wb_cls : fp_classify(ex_fa);
 assign fcls_b  = ffb_mem ? mem_cls : ffb_wb ? wb_cls : fp_classify(ex_fb);
@@ -2104,7 +2114,13 @@ wire ex_sync = exq.sync;
 // there, unless it left)
 logic ld_new_q, ld_own_q;
 wire  ld_dep = ld_new_q | (ld_own_q & ~mem_own_left_q);
-wire ex_wait_wb   = wb_fden & wb_valid & (fq_fa_wb | fq_fb_wb | fq_fc_wb);
+wire ex_wait_wb   = wb_fden_q & wb_fp_match_q;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid & (ex_wait_wb != (wb_valid & wb_fsgl & (wb_result[30:23] == 8'd0) &
+	                         (|wb_result[22:0]) & (fq_fa_wb | fq_fb_wb | fq_fc_wb))))
+		$fatal(1, "the denormal forwarding wait differs");
+/* synthesis translate_on */
 wire ex_stall_ops = completion_dependency | mo_dep | ld_dep | (ex_sync & dc_posted) |
                     ex_wait_wb;
 /* synthesis translate_off */
@@ -3409,6 +3425,9 @@ always_ff @(posedge clk)
 	{fq_a_mem_r, fq_b_mem_r, fq_c_mem_r, fq_fa_mem_r, fq_fb_mem_r, fq_fc_mem_r,
 	 fq_a_wb, fq_b_wb, fq_c_wb, fq_fa_wb, fq_fb_wb, fq_fc_wb,
 	 fq_a_upd_r, fq_b_upd_r, fq_c_upd_r} <= id_to_ex ? fwd_sel_id : fwd_sel_ex;
+// Match all three FP sources in parallel with WB's valid denormal test.
+always_ff @(posedge clk)
+	wb_fp_match_q <= id_to_ex ? (|fwd_sel_id[5:3]) : (|fwd_sel_ex[5:3]);
 // (for the next cycle's operation, as fq_*_wb and ea_held will be)
 wire ea_held_nx = ea_held | (ea_wait & ~ex_stall_ops);
 always_ff @(posedge clk) begin
@@ -4285,7 +4304,8 @@ always_ff @(posedge clk) begin
 		wb_rd_wr  <= mo_valid ? mo_rd_wr : mem_rd_wr;
 		wb_result <= wb_other_g | wb_load_d;
 		wb_fsgl   <= mo_valid ? (mo_load & mo_fp & mo_fsgl) : (mem_load & mem_fp & mem_fsgl);
-		wb_fden_q <= (mo_valid ? (mo_load & mo_fp & mo_fsgl) : (mem_load & mem_fp & mem_fsgl)) & mu_rden;
+		wb_fden_q <= ~reset & mem_leave & ~mem_fault & mu_rden &
+		             (mo_valid ? (mo_load & mo_fp & mo_fsgl) : (mem_load & mem_fp & mem_fsgl));
 		wb_t_cr   <= mo_valid ? mo_t_cr : mem_t_cr;
 		wb_t_xer  <= mo_valid ? mo_t_xer : mem_t_xer;
 		wb_t_lr   <= mo_valid ? mo_t_lr : mem_t_lr;
