@@ -2696,7 +2696,9 @@ endfunction
 // The register read is chosen from the SPR number in ID and registered as
 // a one-hot select (ex_spr_sel): the read is an AND-OR, without the
 // number's compares in front of EX's result.
-localparam int SPR_SEL_N = 24;
+// Decode the bank index in ID too. Each SPRG and BAT then joins the
+// result directly, without an indexed read ahead of the result mux.
+localparam int SPR_SEL_N = 42;
 function automatic logic [SPR_SEL_N-1:0] spr_sel_of(input logic [9:0] n);
 	spr_sel_of = '0;
 	case (n)
@@ -2711,7 +2713,6 @@ function automatic logic [SPR_SEL_N-1:0] spr_sel_of(input logic [9:0] n);
 		10'd27:   spr_sel_of[8]  = 1'b1;   // SRR1
 		10'd268, 10'd284: spr_sel_of[9]  = 1'b1;   // TBL
 		10'd269, 10'd285: spr_sel_of[10] = 1'b1;   // TBU
-		10'd272, 10'd273, 10'd274, 10'd275: spr_sel_of[11] = 1'b1;   // SPRG0-3
 		10'd282:  spr_sel_of[12] = 1'b1;   // EAR
 		10'd287:  spr_sel_of[13] = 1'b1;   // PVR
 		10'd976:  spr_sel_of[14] = 1'b1;   // DMISS
@@ -2722,23 +2723,39 @@ function automatic logic [SPR_SEL_N-1:0] spr_sel_of(input logic [9:0] n);
 		10'd981:  spr_sel_of[19] = 1'b1;   // ICMP
 		10'd982:  spr_sel_of[20] = 1'b1;   // RPA
 		10'd1008: spr_sel_of[21] = 1'b1;   // HID0
-		10'd1010: spr_sel_of[22] = 1'b1;   // IABR
-		default:  spr_sel_of[23] = (n[9:4] == 6'b100001);   // the BATs, 528-543
+		10'd1010: spr_sel_of[11] = 1'b1;   // IABR
+		default: begin
+			if (n[9:2] == 8'd68) spr_sel_of[25:22] = 4'd1 << n[1:0];       // SPRG0-3
+			if (n[9:4] == 6'b100001) spr_sel_of[41:26] = 16'd1 << n[3:0]; // BATs
+		end
 	endcase
 endfunction
 logic [SPR_SEL_N-1:0] ex_spr_sel;
+logic [31:0] spr_banks;
+always_comb begin
+	spr_banks = '0;
+	for (int i = 0; i < 4; i++) spr_banks = spr_banks | ({32{ex_spr_sel[22+i]}} & sprg[i]);
+	for (int i = 0; i < 16; i++) spr_banks = spr_banks | ({32{ex_spr_sel[26+i]}} & bat[i]);
+end
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid & ex_rs[2] &
+	    (spr_banks != ((ex_dec.spr[9:2] == 8'd68) ? sprg[ex_dec.spr[1:0]] :
+	                   (ex_dec.spr[9:4] == 6'b100001) ? bat[ex_dec.spr[3:0]] : 32'd0)))
+		$fatal(1, "one-hot SPR bank read differs from indexed read");
+/* synthesis translate_on */
 wire [31:0] spr_rdata = ({32{ex_spr_sel[0]}}  & xer)   | ({32{ex_spr_sel[1]}}  & lr)    |
                         ({32{ex_spr_sel[2]}}  & ctr)   | ({32{ex_spr_sel[3]}}  & dsisr) |
                         ({32{ex_spr_sel[4]}}  & dar)   | ({32{ex_spr_sel[5]}}  & dec_r) |
                         ({32{ex_spr_sel[6]}}  & sdr1)  | ({32{ex_spr_sel[7]}}  & srr0)  |
                         ({32{ex_spr_sel[8]}}  & srr1)  | ({32{ex_spr_sel[9]}}  & tbl)   |
-                        ({32{ex_spr_sel[10]}} & tbu)   | ({32{ex_spr_sel[11]}} & sprg[ex_dec.spr[1:0]]) |
+                        ({32{ex_spr_sel[10]}} & tbu)   | ({32{ex_spr_sel[11]}} & iabr)  |
                         ({32{ex_spr_sel[12]}} & ear)   | ({32{ex_spr_sel[13]}} & PVR)   |
                         ({32{ex_spr_sel[14]}} & dmiss) | ({32{ex_spr_sel[15]}} & dcmp)  |
                         ({32{ex_spr_sel[16]}} & hash1) | ({32{ex_spr_sel[17]}} & hash2) |
                         ({32{ex_spr_sel[18]}} & imiss) | ({32{ex_spr_sel[19]}} & icmp)  |
                         ({32{ex_spr_sel[20]}} & rpa)   | ({32{ex_spr_sel[21]}} & hid0)  |
-                        ({32{ex_spr_sel[22]}} & iabr)  | ({32{ex_spr_sel[23]}} & bat[ex_dec.spr[3:0]]);
+                        spr_banks;
 // whether the 603 has the SPR (the illegal-instruction decision is
 // registered with the operation, from the instruction word: ex_x_spr_q)
 function automatic logic spr_known_of(input logic [9:0] n, input logic mf);
@@ -2798,8 +2815,9 @@ always_ff @(posedge clk) begin
 	if (~reset & ex_valid & (ex_x_spr_q != (is_sys & ((ex_dec.sys == SYS_MFSPR) | (ex_dec.sys == SYS_MTSPR)) & ~spr_known)))
 		$fatal(1, "registered illegal-SPR decision differs");
 	if (~reset & ex_valid & ((ex_pass_ok_q != pass_ok_of(ex_dec)) | (ex_rs != rs_of(ex_dec)) |
-	                         ((ex_rs[2] | (ex_dec.sys == SYS_MTSPR)) & (ex_spr_sel != spr_sel_of(ex_dec.spr)))))
-		$fatal(1, "a select registered with the operation differs from the operation's");
+	                         (ex_spr_sel != (ex_rs[2] ? spr_sel_of(ex_dec.spr) : '0))))
+		$fatal(1, "select mismatch insn=%h rs=%h expected=%h spr=%d sel=%h expected=%h",
+		       ex_insn, ex_rs, rs_of(ex_dec), ex_dec.spr, ex_spr_sel, ex_rs[2] ? spr_sel_of(ex_dec.spr) : '0);
 end
 /* synthesis translate_on */
 wire x_priv   = ex_dec.priv & msr[MSR_PR] & ~x_spr;
@@ -3125,8 +3143,10 @@ function automatic logic [RS_N-1:0] rs_of(input dec_t d);
 	         sys & (d.sys == SYS_MFSPR), sys & (d.sys == SYS_MFMSR), sys & (d.sys == SYS_MFSR)};   // 2, 1, 0
 endfunction
 logic [RS_N-1:0] ex_rs;
+wire [RS_N-1:0] id_rs = (seq_nop | seq_cr_op) ? '0 : rs_of(id_dec);
+// The SPR read enable is part of the registered one-hot select.
 // (the registers read whole first: they are early; the units' results join last)
-(* keep = "true" *) wire [31:0] sys_result = ({32{ex_rs[3]}} & cr) | ({32{ex_rs[2]}} & spr_rdata) |
+(* keep = "true" *) wire [31:0] sys_result = ({32{ex_rs[3]}} & cr) | spr_rdata |
                          ({32{ex_rs[1]}} & msr) | ({32{ex_rs[0]}} & sr[sr_idx]) | ({32{ex_rs[4]}} & fpscr);
 wire [31:0] int_flat = ({32{ex_rs[6]}} & int_sum) | ({32{ex_rs[7]}} & int_log) | ({32{ex_rs[8]}} & int_rot) |
                        ({32{ex_rs[9]}} & int_clz) | ({32{ex_rs[10]}} & int_exts) |
@@ -3201,9 +3221,29 @@ always_ff @(posedge clk)
 wire int_neg_flat  = (ex_rs[6] & int_sum[31]) | (ex_rs[7] & int_log[31]) | (ex_rs[8] & (ex_dec.ic.sh_reg ? rot_res_q[31] : int_rot_imm_neg)) |
                      (ex_rs[10] & int_exts[31]) |
                      (ex_rs[11] & int_mul_lo[31]) | (ex_rs[12] & int_mul_hi[31]) | (ex_rs[13] & int_div_q[31]);
-wire int_lt_flat   = ex_dec.ic.is_signed ? int_lts : int_ltu;
+// Compare the possible sources before forwarding. Either operand may
+// come from MEM or WB, with MEM taking priority. Two uses of the same
+// forwarded word are equal without a compare.
+(* keep = "true" *) wire eq_ab = ex_a == ex_b;
+(* keep = "true" *) wire eq_am = ex_a == mem_result[31:0];
+(* keep = "true" *) wire eq_aw = ex_a == wb_result[31:0];
+(* keep = "true" *) wire eq_mb = mem_result[31:0] == ex_b;
+(* keep = "true" *) wire eq_wb = wb_result[31:0] == ex_b;
+(* keep = "true" *) wire eq_mw = mem_result[31:0] == wb_result[31:0];
+wire cmp_eq = fa_mem ? (fb_mem | (fb_wb ? eq_mw : eq_mb)) :
+              fa_wb  ? (fb_mem ? eq_mw : (fb_wb | eq_wb)) :
+                       (fb_mem ? eq_am : fb_wb ? eq_aw : eq_ab);
+// The carry from B - A says A <= B unsigned. Opposite signs reverse
+// that ordering for a signed compare. GT needs no equality reduction.
+wire cmp_le = int_ca_add ^ (ex_dec.ic.is_signed & (op_a[31] ^ op_b[31]));
 wire int_so_flat   = xer[31] | (ex_dec.ic.oe & int_ov);
-wire [3:0] int_cr_cmp = {int_lt_flat, ~int_lt_flat & ~int_eq, int_eq, xer[31]};
+wire [3:0] int_cr_cmp = {cmp_le & ~cmp_eq, ~cmp_le, cmp_eq, xer[31]};
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid & ex_rs[14] & ((cmp_eq != int_eq) |
+	    ((cmp_le & ~cmp_eq) != (ex_dec.ic.is_signed ? int_lts : int_ltu))))
+		$fatal(1, "forwarded compare differs from the ALU");
+/* synthesis translate_on */
 assign int_cr_flat = ex_rs[14] ? int_cr_cmp :
                                      {int_neg_flat, ~int_neg_flat & ~int_zero_flat, int_zero_flat, int_so_flat};
 /* synthesis translate_off */
@@ -3447,8 +3487,8 @@ always_ff @(posedge clk) begin
 		// known apart: its arms' muxes are then not in front of these)
 		ex_pass_ok_q <= seq_nop ? 1'b0 : seq_cr_op ? 1'b1 : pass_ok_of(id_dec);
 		ex_x_spr_q   <= id_x_spr;
-		ex_spr_sel   <= spr_sel_of(id_spr_n);
-		ex_rs        <= (seq_nop | seq_cr_op) ? '0 : rs_of(id_dec);
+		ex_spr_sel   <= id_rs[2] ? spr_sel_of(id_spr_n) : '0;
+		ex_rs        <= id_rs;
 		ex_rot_chk_q <= id_rot2;
 		ex_rot_n_q    <= id_rot_sr ? (5'd0 - id_dec.ic.sh) : id_dec.ic.sh;
 		ex_mask_i_q   <= id_rot_sr ? id_mask_sr : id_mask_rl;
@@ -3839,7 +3879,7 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.d_wdata_next (mu_wdata_next),
 	.d_ea        (mu_ea),
 	.d_cancel    (mu_cancel),
-	.d_xl_flush  (mem_fault | (ex_leave & (ex_exc | (ex_last & (is_rfi | is_mtmsr | is_xlate))))),
+	.d_xl_flush  (redir_far),
 	.d_gnt       (mu_gnt_held),
 	.d_rvalid    (mu_rvalid),
 	.d_rv_hit    (mu_rv_hit),

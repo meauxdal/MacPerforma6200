@@ -136,7 +136,17 @@ The Dec 27 09:28 whole-machine fit (seed 1, slow 100 °C) reached 65.89 MHz. Wor
 - **FPU** (−1.844 ns from `lz_q[1]` to `sk_q`, 10.470 ns of wiring). Select the leading bit by group and position beside the normalization shifter to steer the correction.
 - **Fetch** (−1.741 ns from `fetch_stage_head` to `id_dec_q.rb_rd`). Decode rB use and the immediate in each slot before selecting the head.
 
-The full CPU regression output matches the pre-change run byte for byte, including reported cycle counts. Simulation checks the changed decisions against their old expressions. Quartus 17 elaborates the CPU. Timing is unmeasured for these changes. Watch the new page match and predictor enables for late inputs from the grant and redirect.
+The full CPU regression output matches the pre-change run byte for byte, including reported cycle counts. Simulation checks the changed decisions against their old expressions. Quartus 17 elaborates the CPU.
+
+The Dec 27 11:05 fit of 16bf757 (seed 1, slow 100 °C) reached 65.96 MHz, −1.827 ns worst setup, −73.812 ns total, 245 failing endpoints and 34,061 ALMs. Only 14 endpoints now have their worst path from `S_HOLD0`. The new page match misses by 0.602 ns on its input. The worst path from `pred_hold` passes by 2.416 ns, and `lz_q` to `sk_q` by 1.367 ns. The fetch head to rB use passes by 10.209 ns, with a remaining miss of 0.046 ns to FP use.
+
+## SPR reads, integer compares and data translation
+
+- **SPR read to MEM** (−1.827 ns, 11.119 ns of routing). Register the read enable and individual selects for the four SPRGs and sixteen BATs in ID. The data still comes from the live registers in EX.
+- **Forwarded rB to CR** (−1.538 ns). Compare the six distinct pairs of possible sources in parallel. The forwarding selects choose equality. For A greater than B use the inverse carry from B − A, flipping the order for opposite signs in a signed compare.
+- **Completion to cached translation validity** (−1.440 ns). A far redirect masks all four entries together. Clear the stored bits at the following edge, keeping a new install then. Request cancellation and the cycle when a translation stops matching are unchanged.
+
+The full CPU regression matches 16bf757's output byte for byte. Simulation checks the bank reads, comparison and effective valid bits against the original behavior. All 1,024 SPR numbers also matched the old decode and bank index in an isolated test. Quartus 17 elaborates the CPU. The timing and area cost of the parallel compares and wider SPR select remain unmeasured.
 
 ## The next cut
 

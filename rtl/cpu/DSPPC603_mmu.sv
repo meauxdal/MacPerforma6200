@@ -404,7 +404,14 @@ xl_t ixl, dxl, d_lookup_load, d_lookup_store;
 localparam int DXL_N = 4;
 xl_t d_cached_load [DXL_N], d_cached_store [DXL_N];
 logic [31:0] d_cached_sr_e [DXL_N];
-logic [DXL_N-1:0] d_cached_valid;
+// A redirect invalidates the whole bank. Register that one decision
+// alongside the CPU's far redirect instead of feeding it into each
+// entry's write enable. Mask the bank immediately, then clear its
+// stored bits at the next edge, preserving any new install at that edge.
+logic d_redirect_q, d_invalidate_q;
+logic [DXL_N-1:0] d_valid_bits;
+wire d_drop = d_redirect_q | d_invalidate_q;
+wire [DXL_N-1:0] d_cached_valid = d_valid_bits & {DXL_N{~d_drop}};
 logic [19:0] d_cached_page [DXL_N];
 logic [DXL_N-1:0] d_cached_dr, d_cached_pr;
 logic [1:0] d_cached_next;                 // round-robin replacement
@@ -725,6 +732,9 @@ wire [31:0]  d_dar_now = (d_addr_held == d_ea[31:2]) ? d_ea : {d_addr_held, 2'b0
 // mispredicted branch keeps them.
 assign d_install = (d_state == D_IDLE) & d_req_held & ~d_held_hit & d_lookup_ready;
 always_ff @(posedge clk) begin
+	d_redirect_q <= d_xl_flush & ~reset;
+	d_invalidate_q <= reset | sr_changed | tlbie | w_we;
+	if (d_drop) d_valid_bits <= '0;
 	if (d_install) begin
 		d_cached_page[d_cached_next] <= d_page_q;
 		d_cached_dr[d_cached_next] <= msr_dr;
@@ -732,12 +742,20 @@ always_ff @(posedge clk) begin
 		d_cached_load[d_cached_next] <= d_lookup_load;
 		d_cached_store[d_cached_next] <= d_lookup_store;
 		d_cached_sr_e[d_cached_next] <= d_sr_q;
-		d_cached_valid[d_cached_next] <= 1'b1;
+		d_valid_bits[d_cached_next] <= 1'b1;
 		d_cached_next <= d_cached_next + 2'd1;
 	end
-	if (reset | d_xl_flush | sr_changed | tlbie | w_we) d_cached_valid <= '0;
 	if (reset) d_cached_next <= 2'd0;
 end
+/* synthesis translate_off */
+logic [DXL_N-1:0] d_valid_ref;
+always_ff @(posedge clk) begin
+	if (d_install) d_valid_ref[d_cached_next] <= 1'b1;
+	if (reset | d_xl_flush | sr_changed | tlbie | w_we) d_valid_ref <= '0;
+	if (~reset & (d_cached_valid != d_valid_ref))
+		$fatal(1, "cached translation validity differs after flush or install");
+end
+/* synthesis translate_on */
 
 // the data side's own bus request
 // The hit's ok from a bit per entry (a load's or a store's ok, less dcbz's
