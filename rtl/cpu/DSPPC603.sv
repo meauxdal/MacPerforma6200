@@ -363,6 +363,7 @@ typedef struct packed {
 	logic pass;             // may leave before the FP operations queued ahead of it (ex_go)
 	logic bad;              // drops the instruction whatever it does: a failed fetch, illegal, privileged, FP off
 	logic tmiss;            // the fetch did not go to a bc's or b's target
+	logic word;             // an access that must be word-aligned (x_align_w)
 } exq_t;
 exq_t        exq;
 logic [31:0] ex_btgt;       // that target
@@ -549,6 +550,7 @@ logic        ex_done;
 logic        x_pre;         // known without executing the instruction
 logic        ex_abort;      // the instruction in EX is dropped
 logic        ex_exc;        // an exception is taken as it leaves
+logic        ex_exc_na;     // ... for a reason other than a misaligned address
 logic [11:0] exc_vector;
 logic [31:0] fpscr_next;
 logic        mem_fault;     // MEM exception: DSI, or interrupt before the first grant
@@ -1856,6 +1858,7 @@ function automatic exq_t exq_of(input dec_t d);   // (d: ID's operation; the res
 	                ~((d.unit == UNIT_SYS) & ((d.sys == SYS_MFFS) | (d.sys == SYS_MTFSF) | (d.sys == SYS_MTFSFI) |
 	                                          (d.sys == SYS_MTFSB0) | (d.sys == SYS_MTFSB1) | (d.sys == SYS_MCRFS)));
 	exq_of.bad    = id_isi | ~id_dec.valid | id_x_spr | (d.priv & msr[MSR_PR]) | (d.fp_use & ~msr[MSR_FP]);
+	exq_of.word   = (d.mem_rd | d.mem_wr) & ((d.seq == SEQ_MULTI) | d.mem_fp | (d.resv != RESV_NONE));
 	exq_of.tmiss  = id_cf ? ({id_cf_tgt, 2'b00} != id_pred) : ~sum_is(id_br_base, id_dec.imm, id_pred);
 endfunction
 wire id_seq_miss = ~sum_is(id_pc, id_cf ? 32'd8 : 32'd4, id_pred);
@@ -1868,6 +1871,7 @@ always_ff @(posedge clk)
 		    (exq.fsys != (ex_dec.fpscr_wr & (ex_dec.unit != UNIT_FPU))) |
 		    (exq.sync != ((ex_insn[31:26] == 6'd31) & (ex_insn[10:1] == 10'd598))) |
 		    (exq.simple != (is_fpu & fp_simple_of(ex_dec.fc.op))) |
+		    (exq.word != ((ex_dec.mem_rd | ex_dec.mem_wr) & ((ex_dec.seq == SEQ_MULTI) | ex_dec.mem_fp | (ex_dec.resv != RESV_NONE)))) |
 		    (exq.elig != (is_fpu & ex_dec.frd_wr & ~fp_simple_of(ex_dec.fc.op) & ~seq_miss & ~ex_fold & ~ex_cf & ex_first & ex_last & ~fp_trap_on)))
 			$fatal(1, "a decode registered with EX's operation differs from its own");
 		if (exq.bad != (x_isi | x_priv | x_ill | x_fpu))
@@ -2438,6 +2442,7 @@ logic [11:0] itt_c_idx_q;
 logic [7:0]  itt_c_tag_q;
 logic [29:0] itt_c_tgt_q;
 wire [11:0] itt_com_h_now = itt_c_q ? itt_fold(itt_com_h, {itt_c_tgt_q, 2'b00}) : itt_com_h;
+wire        itt_redir     = ex_leave & ex_last & (is_rfi | is_mtmsr | is_xlate | pc_miss);
 wire        ex_ind_cand   = ex_last & ~is_rfi & br_taken & ex_ind & ~mem_fault;
 always_ff @(posedge clk) begin
 	itt_c_q     <= ex_ind_commit & ~reset;
@@ -2459,7 +2464,10 @@ always_ff @(posedge clk) begin
 		itt_tgt_mem[itt_c_idx_q[ITT_BITS-1:0]] <= itt_c_tgt_q;
 	end
 	itt_com_h <= itt_com_h_now;
-	if (redir) itt_spec_h <= ex_ind_cand ? itt_fold(itt_com_h_now, next_pc) : itt_com_h_now;
+	// (an exception's restore comes a cycle later, with the fetch's own
+	// redirect, far_q: its decision is then not in front of the history)
+	if (far_q) itt_spec_h <= itt_com_h_now;
+	else if (itt_redir) itt_spec_h <= ex_ind_cand ? itt_fold(itt_com_h_now, next_pc) : itt_com_h_now;
 	else if (fetch_go & btb_taken & (btb_is_return | btb_is_ctr)) itt_spec_h <= itt_fold(itt_spec_h, pred_pc);
 	if (reset) begin
 		itt_com_h <= 12'd0;
@@ -2784,9 +2792,27 @@ always_ff @(posedge clk)
 /* synthesis translate_on */
 
 // the 604 does not perform these accesses unless they are word-aligned
-wire x_align_w = (ex_dec.mem_rd | ex_dec.mem_wr) &
-                 ((ex_dec.seq == SEQ_MULTI) | ex_dec.mem_fp | (ex_dec.resv != RESV_NONE)) &
-                 (ea_sum[1:0] != 2'b00);
+// (the two low bits are added apart from the address, once for each place its
+// operands can come from: the forwarding selects, registers, then only choose,
+// and the exception decision does not wait for the adder; 75 MHz)
+function automatic logic low_nz(input logic [1:0] a, input logic [1:0] b);
+	logic [1:0] s;
+	begin
+		s = a + b;
+		low_nz = (s != 2'b00);
+	end
+endfunction
+wire ea_nz_rr = low_nz(ex_a[1:0], ex_b[1:0]);
+wire ea_nz_wr = low_nz(wb_result[1:0], ex_b[1:0]);
+wire ea_nz_rw = low_nz(ex_a[1:0], wb_result[1:0]);
+wire ea_nz_ww = low_nz(wb_result[1:0], wb_result[1:0]);
+wire ea_low_nz = ea_wb_a ? (ea_wb_b ? ea_nz_ww : ea_nz_wr) : (ea_wb_b ? ea_nz_rw : ea_nz_rr);
+wire x_align_w = exq.word & ea_low_nz;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid & (ea_low_nz != (ea_sum[1:0] != 2'b00)))
+		$fatal(1, "the address's low bits differ from the adder's");
+/* synthesis translate_on */
 // (from the registers' sum: an access whose operand is still forwarded waits)
 // ... and dcbz takes an alignment exception while the data cache is
 // disabled or locked (HID0[DCE], HID0[DLOCK]); the same for a write-through
@@ -2806,7 +2832,9 @@ wire x_align  = x_align_w | x_align_z | x_align_le;
 // eciwx and ecowx: a DSI, this machine having no external control facility
 wire x_ecx    = ex_dec.mem_ext;
 
-assign ex_abort = x_pre | x_sc | x_trap | x_align | x_ecx;   // the instruction has no effect
+// (what is known without the address, and the rest)
+wire   ex_abort_na = x_pre | x_sc | x_trap | x_align_z | x_align_le | x_ecx;
+assign ex_abort = ex_abort_na | x_align_w;   // the instruction has no effect
 
 // an enabled floating-point exception this instruction raises itself: it
 // completes, then traps
@@ -2814,6 +2842,13 @@ assign ex_abort = x_pre | x_sc | x_trap | x_align | x_ecx;   // the instruction 
 // enabled it answers from S_DONE, so the rounding is never in this path)
 wire x_fpen   = ~ex_abort & ex_dec.fpscr_wr & (is_fpu ? fpu_fex_q : fsys_fpscr_q[30]) & fp_trap_on;
 assign ex_exc = ex_abort | x_fpen;
+// ... without a misaligned address, which an operation that sets FEX cannot have
+assign ex_exc_na = ex_abort_na | (ex_dec.fpscr_wr & (is_fpu ? fpu_fex_q : fsys_fpscr_q[30]) & fp_trap_on);
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_leave & (ex_exc != (ex_exc_na | x_align_w)))
+		$fatal(1, "the exception without the address's part differs");
+/* synthesis translate_on */
 
 localparam logic [31:0] SRR1_TEA = 32'h00040000;   // SRR1[13]: a transfer error ended the access
 logic [31:0] exc_info;      // the cause bits of SRR1
@@ -3622,6 +3657,16 @@ DSPPC603_mem_unit #(.WAYS (CACHE_WAYS)) mem_unit
 
 // (an access is of no unit: done when it is not stalled)
 assign mu_valid = ex_valid & ex_mem_access & ~ex_stall & ~ex_abort & mem_room & ex_go & ~mem_fault;
+// What a redirect takes back in the MMU. Not for a misaligned address, whose
+// decision comes late: that operation has asked for nothing, and no older
+// access can still be waiting for its translation.
+wire   mu_cancel = mem_fault |
+                   (ex_leave & (ex_exc_na | (ex_last & (is_rfi | is_mtmsr | is_xlate | pc_miss))));
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & redir & ~mu_cancel & (mu_req_held | (mmu.d_state != 0)))
+		$fatal(1, "a misaligned access's redirect finds a translation under way");
+/* synthesis translate_on */
 /* synthesis translate_off */
 always_ff @(posedge clk)
 	if (~reset & ex_valid & ex_mem_access & ~ex_abort & (ex_done == ex_stall))
@@ -3705,7 +3750,7 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.d_wide      (mu_wide),
 	.d_wdata_next (mu_wdata_next),
 	.d_ea        (mu_ea),
-	.d_cancel    (redir),
+	.d_cancel    (mu_cancel),
 	.d_xl_flush  (mem_fault | (ex_leave & (ex_exc | (ex_last & (is_rfi | is_mtmsr | is_xlate))))),
 	.d_gnt       (mu_gnt_held),
 	.d_rvalid    (mu_rvalid),

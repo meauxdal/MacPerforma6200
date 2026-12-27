@@ -168,8 +168,10 @@ wire        a_snan = ka.snan, b_snan = kb.snan;
 wire [52:0] a_m = {~a_ez, ia[51:0]};
 wire [52:0] b_m = {~b_ez, ib[51:0]};
 wire [52:0] c_m = {~c_ez, ic[51:0]};
-wire signed [13:0] a_e = $signed({3'b000, a_ez ? 11'd1 : ia[62:52]}) - 14'sd1075;
-wire signed [13:0] b_e = $signed({3'b000, b_ez ? 11'd1 : ib[62:52]}) - 14'sd1075;
+wire signed [13:0] a_x = $signed({3'b000, a_ez ? 11'd1 : ia[62:52]});     // biased
+wire signed [13:0] b_x = $signed({3'b000, b_ez ? 11'd1 : ib[62:52]});
+wire signed [13:0] a_e = a_x - 14'sd1075;
+wire signed [13:0] b_e = b_x - 14'sd1075;
 wire signed [13:0] c_e = $signed({3'b000, c_ez ? 11'd1 : ic[62:52]}) - 14'sd1075;
 
 // ---- what the instruction is ----------------------------------------------
@@ -493,7 +495,7 @@ logic  f_div, f_rsq;
 // x * y + z, or x / z
 logic [52:0] mx, my, mz;
 logic signed [13:0] ex, ey, ez;
-logic signed [13:0] ex_p56, ex_m108, ex_m52;   // ex + 56, - 108, - 52, as loaded: fadd's alignment
+logic signed [13:0] a_dist, a_over, a_lost;    // fadd's alignment, as loaded: ex - ez + 56, - 108, - 52
 logic        s_p_f, s_z_f; // sign of the product or quotient; sign the addend contributes with
 logic        p_zero;       // no product
 logic        z_zero;       // no addend
@@ -654,12 +656,11 @@ wire [7:0]  add_lz   = (add_pin ? 8'd0 : 8'd54) + (add_win[4] ? 8'd0 : add_win[3
 // or at 105 or 104 (the product); the sum's leading one is there or one
 // place above. The count for the place above, from registers alone:
 wire [7:0]  add_plz    = p_q[105] ? 8'd55 : 8'd56;
-// S_ALGN's distance: fadd's y is 1.0 (ey = -52), so e_dist is ex - ez + 56,
-// one subtraction. The shifter starts from its low byte at once; whether
-// the addend is pinned at the top (a negative distance) or wholly shifted
-// out (beyond 163) is decided beside it and only selects at the end.
-wire signed [13:0] a_dist = ex_p56 - ez;
-wire signed [13:0] a_over = ex_m108 - ez;       // ... less 164: negative up to 163
+// S_ALGN's distance: fadd's y is 1.0 (ey = -52), so e_dist is ex - ez + 56.
+// It is found as the operands are loaded (75 MHz: the subtraction was in front
+// of the shifter). Whether the addend is pinned at the top (a negative
+// distance) or wholly shifted out (beyond 163: a_over, the distance less 164,
+// is not negative) is decided beside the shift and only selects at the end.
 wire        a_pin      = p_zero | (~z_zero & a_dist[13]);
 wire        a_big      = ~a_over[13];
 /* synthesis translate_off */
@@ -670,8 +671,8 @@ always_ff @(posedge clk)
 wire [7:0]  algn_sr    = a_pin ? 8'd0 : a_big ? 8'd163 : a_dist[7:0];
 // S_ALGN's sticky bit without OR-ing through the shifter: the addend's bit i
 // sits at 108 + i and is shifted out when that is below the distance: its
-// lowest distance - 108 bits are lost, tested under a mask beside the shift.
-wire signed [13:0] a_lost = ex_m52 - ez;
+// lowest distance - 108 bits (a_lost) are lost, tested under a mask beside the
+// shift.
 logic [15:0] lost_fine;
 logic        lost_any;
 always_comb begin
@@ -1356,9 +1357,9 @@ always_ff @(posedge clk) begin
 	if (front_ok) begin
 		// x * y + z
 		mx <= a_m;  ex <= a_e;
-		ex_p56  <= $signed({3'b000, a_ez ? 11'd1 : ia[62:52]}) - 14'sd1019;
-		ex_m108 <= $signed({3'b000, a_ez ? 11'd1 : ia[62:52]}) - 14'sd1183;
-		ex_m52  <= $signed({3'b000, a_ez ? 11'd1 : ia[62:52]}) - 14'sd1127;
+		a_dist <= a_x - b_x + 14'sd56;
+		a_over <= a_x - b_x - 14'sd108;
+		a_lost <= a_x - b_x - 14'sd52;
 		my <= c_m;  ey <= c_e;
 		mz <= b_m;  ez <= b_e;
 		s_p_f  <= s_prod;

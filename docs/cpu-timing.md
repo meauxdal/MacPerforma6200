@@ -113,7 +113,18 @@ In the fit of 02751ba the worst path starts at the branch target buffer's collis
 
 The compare existed because the RAMs were `no_rw_check`: a row read while it was written was undefined, so it was made to miss. The RAMs now give the row as it was, which is what a read one cycle earlier gives, and the compare and the forwarded row are gone. Quartus already builds 70 other RAMs of this design that way (`OLD_DATA`). Tag and target are written in the same cycle, so the old pair belongs together. A fold entry, which EX does not verify, ends by its epoch, and the hit still checks that as the row is used.
 
-The regression passes. Its cycle counts change by +0.003% in total: 37 of 77 runs are identical, the rest lie between -0.46% and +0.23%. The machine's first 500 ms in simulation are identical to 02751ba's, so no collision changes anything there. In its fit the map report gives all four RAMs as `OLD_DATA`, and the loop is gone from the 20 worst paths. Those now start at the forwarded address, which is cut 1 below.
+The regression passes. Its cycle counts change by +0.003% in total: 37 of 77 runs are identical, the rest lie between -0.46% and +0.23%. The machine's first 500 ms in simulation are identical to 02751ba's, so no collision changes anything there. In its fit the map report gives all four RAMs as `OLD_DATA`, and the loop is gone from the 20 worst paths. Those now start at the forwarded address: see the next section.
+
+## The misaligned address
+
+In A11's fit 18 of the 20 worst paths go from the forwarded address (`wb_result[1]`, `ea_wb_a`, `ea_wb_b`; -1.753 to -1.643) to the MMU's `D_FAULT` and to the predictions' history, `itt_spec_h`. The source gives it away: bit 1 of the address decides, for the accesses that must be word-aligned, whether EX takes an alignment exception. That went through the address adder, `ex_exc` and the redirect. Read from the code, not from a path report. The other two run from the FPU's `ez` through a subtraction and the 161-bit shifter to `zal`. Four changes:
+
+- **The low bits are added apart from the address** (`ea_low_nz`), once for each of the four places the two operands can come from, and the registered selects only choose. Which accesses must be aligned is a register (`exq.word`).
+- **An exception restores the history a cycle later**, with `far_q`, as the fetch is redirected then too. It only steers predictions.
+- **The MMU's cancel leaves the misaligned address out** (`mu_cancel`). That operation has asked for nothing, and an assertion checks that no older access is waiting for a translation.
+- **fadd's distance is found as the operands are loaded** (`a_dist`, `a_over`, `a_lost`), from the two exponents, so the shifter starts from registers. The risk is at the other end: the exponents come out of EX's forwarding, now in front of a three-way sum.
+
+The regression passes with output identical to 1ccddab's, cycle counts included, and the machine's first 500 ms in simulation are identical too. It takes misaligned exceptions, but never one with a forwarded address: that case rests on the assertion that compares `ea_low_nz` with the adder for every operation in EX. Not fitted yet and not through Quartus' elaboration.
 
 ## The next cut
 
