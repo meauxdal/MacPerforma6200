@@ -182,7 +182,15 @@ Three sources accounted for 209 of the 348 endpoint failures in that fit: `lz_q`
 
 The report did not show which way `hid0` reached `ras_stop_q`; both ways found by reading the code are cut. `lz_q` is not: its shift and the correction behind it have no cut that keeps the cycle count.
 
-The full regression output matches 649a437 byte for byte, including cycles. So do the machine's first 500 ms, bus trace and program counters alike. Simulation checks each new decision against the old one, and breaking the next-word select, the cache's enable or the dcbz decision on purpose stops the regression. Not through Quartus yet.
+The full regression output matches 649a437 byte for byte, including cycles. So do the machine's first 500 ms, bus trace and program counters alike. Simulation checks each new decision against the old one, and breaking the next-word select, the cache's enable or the dcbz decision on purpose stops the regression.
+
+The Dec 27 15:00 fit of 25f370f (seed 1, slow 1100 mV at 100 °C) reached 64.14 MHz, −2.259 ns setup, −264.563 ns total, 422 failing endpoints and 34,186 ALMs. The CPU improved: 235 endpoints, −63.1 ns total, −1.325 ns worst (`wb_result` to `mem_result`); at −40 °C, 111 and −1.416 ns (`r_c.rn` to `fin_result`). The colliding store's word select passes by 2.617 ns, `pend_w1` by 0.279 ns and the worst path from `hid0` by 2.758 ns. The worst from `mem_unit.cp` misses by 0.416 ns. `landed_w1` still misses by 0.942 ns, from `desc.tw`. `wb_valid` slipped to −0.953 ns.
+
+## The serial chip's strobe
+
+The other 185 failures of that fit, −201.3 ns in all, ran from Capella's bus address through the I/O decode into the SCC, which was placed in the far corner of the chip (one wire took 3.9 ns). `io_block` now registers the SCC's strobe, direction and D/C select a clock ahead, as it already did the data. No clock is added.
+
+`verilator/tb_io_block.sv` writes and reads back both channels and makes 40,000 random accesses. The answers and their clocks are the same as before the change, and breaking the strobe, the direction or the select stops it. The machine's first 500 ms never reach the SCC, so they say nothing here. Not through Quartus yet.
 
 ## The next cut
 

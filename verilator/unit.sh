@@ -8,6 +8,7 @@ mkdir -p "$out"
 io="rtl/io/rate_enable.sv rtl/io/via6522.sv"
 declare -A sources=(
     [tb_asc_pt3]="rtl/machine/asc_pt3.sv $io"
+    [tb_io_block]="rtl/machine/io_block.sv rtl/machine/asc_pt3.sv rtl/io/se30_scc.v rtl/io/se30_scc_chan.v $io"
     [tb_capella]="rtl/machine/capella.sv"
     [tb_primetime]="rtl/machine/primetime.sv $io"
     [tb_sdram]="rtl/sdram.sv"

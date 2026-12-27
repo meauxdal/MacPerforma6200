@@ -55,6 +55,26 @@ module io_block #(
     end
     wire strobe = state == STROBE;
 
+    // The SCC's strobe and selects are registered too: the address decode is
+    // then not in front of the chip's logic (75 MHz). They are up in STROBE,
+    // as the bus holds an access until its answer (checked below).
+    logic scc_stb, scc_rd, scc_a2;
+    always_ff @(posedge clk) begin
+        scc_stb <= !reset && state == IDLE && sel_scc && !ready;
+        if (state == IDLE) begin
+            scc_rd <= !bus_we;
+            scc_a2 <= bus_addr[2];
+        end
+    end
+    /* synthesis translate_off */
+    always_ff @(posedge clk) if (!reset) begin
+        if (scc_stb != (strobe && sel_scc))
+            $fatal(1, "the SCC's registered strobe differs from its decode");
+        if (scc_stb && (scc_rd != !bus_we || scc_a2 != bus_addr[2]))
+            $fatal(1, "the SCC's registered selects differ from the bus");
+    end
+    /* synthesis translate_on */
+
     always_ff @(posedge clk) begin
         ready <= 1'b0;
         if (reset) begin
@@ -127,8 +147,8 @@ module io_block #(
     assign rts_a = !hsko_a;
     se30_scc scc (
         .clk, .pclk_en, .rtxca(rtxc), .rtxcb(rtxc), .a_trxc(trxc), .b_trxc(trxc),
-        .reset_n(!reset), .stb(strobe && sel_scc), .rd(!bus_we),
-        .a1(!upper), .a2(bus_addr[2]), .wdata(scc_byte), .rdata(scc_q),
+        .reset_n(!reset), .stb(scc_stb), .rd(scc_rd),
+        .a1(!upper), .a2(scc_a2), .wdata(scc_byte), .rdata(scc_q),
         .irq_n, .w_req_n(),
         .a_rxd(rxd_a), .a_hski(!cts_a), .a_gpi(1'b0),
         .b_rxd(1'b1), .b_hski(1'b1), .b_gpi(1'b0),
