@@ -37,6 +37,12 @@ module sim_top (
     input  logic [24:0] ps2_mouse,
     output logic signed [15:0] audio_l, audio_r,
     // taps
+    // Cuda's RAM, written to put it in a state that takes a long boot to reach
+    input  logic        poke,
+    input  logic [8:0]  poke_addr,
+    input  logic [7:0]  poke_data,
+    output logic [8:0]  cuda_flags,       // its RAM at A2, and TREQ
+    output logic [12:0] cuda_addr,
     output logic        machine_reset, io_done, io_we, io_err, unmapped, overlay,
     output logic [31:0] io_addr, io_data,
     output logic [3:0]  io_be,
@@ -63,6 +69,11 @@ module sim_top (
         .fd_ack(sd_ack[4]), .fd_buff_din,
         .timestamp, .pram_h_we(1'b0), .pram_h_addr(7'd0), .pram_h_wdata(16'd0),
         .pram_h_rdata(), .pram_wr_stb(), .ps2_key, .ps2_mouse);
+
+    always @(posedge clk)
+        if (poke) dut.board.io.cuda_host.cuda.board.mcu.ram[poke_addr - 9'h090] <= poke_data;
+    assign cuda_flags = {dut.board.io.cuda_treq, dut.board.io.cuda_host.cuda.board.mcu.ram[9'h012]};
+    assign cuda_addr = dut.board.io.cuda_host.cuda.board.mcu.cpu_addr;
 
     wire bus_valid = dut.bus_valid, bus_we = dut.bus_we;
     wire [31:0] bus_addr = dut.bus_addr, bus_wdata = dut.bus_wdata;

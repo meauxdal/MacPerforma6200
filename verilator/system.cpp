@@ -1,7 +1,14 @@
 // Runs the whole machine with a user-supplied ROM.
 //   system --rom FILE [--ms N] [--io FILE] [--frame FILE.ppm] [--ram MB]
 //          [--disk FILE] [--cd FILE] [--scsi0 FILE] [--floppy FILE] [--save FILE] [--load FILE] [--pc FILE] [--from-ms N]
+//          [--resets FILE]
 // The disk image is read into memory; writes to it are not saved.
+// --resets forks a copy of the running machine for each line of FILE,
+//     NAME RESET_MS [tick|adb AFTER_MS]
+// and holds the machine (not power) in reset for 0.1 ms at RESET_MS. AFTER_MS
+// from there (it may be negative) Cuda gets what Mac OS switches on: tick, its
+// one-second packets with one due now; adb, autopoll and a moving mouse. Each
+// copy runs --after-ms (260) more and writes its device accesses to NAME.io.
 // Times count from the CPU's release. --io writes one line per device access
 // in the format of the MAME reference's trace, repeats folded.
 #include "Vsim_top.h"
@@ -9,6 +16,11 @@
 #include "verilated.h"
 #include "verilated_save.h"
 #include <chrono>
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <deque>
 #include <cstdint>
 #include <cstdio>
@@ -96,7 +108,7 @@ int main(int argc, char **argv) {
         t.clk = 1; t.eval(); ++cycle;
     };
     t.ram_size = unsigned(num("--ram", 8)) / 8;
-    t.timestamp = 0; t.ps2_key = 0; t.ps2_mouse = 0;
+    t.timestamp = 0; t.ps2_key = 0; t.ps2_mouse = 0; t.poke = 0; t.poke_addr = 0; t.poke_data = 0;
     t.power_reset = 1; t.hold_reset = 0; t.mem_ack = 0;
     t.monitor = 0; t.ddr_busy = 0; t.ddr_valid = 0; t.img_mounted = 0; t.sd_ack = 0; t.sd_buff_wr = 0;
     SdHost host(5, 1);
@@ -148,13 +160,64 @@ int main(int argc, char **argv) {
     uint32_t last_pc = 0;
     unsigned lost_lines = 0;
     std::map<uint32_t, unsigned> exceptions;
+    struct Case { std::string name, kind; uint64_t reset, poke, fork; };
+    std::vector<Case> cases;
+    const auto at = [&](double ms) { return uint64_t(ms * 1000 * MHZ); };
+    if (opt.count("--resets")) {
+        std::ifstream in(opt["--resets"]);
+        for (std::string text; std::getline(in, text);) {
+            std::istringstream s(text);
+            Case c; double ms, after = 0;
+            if (!(s >> c.name >> ms)) continue;
+            s >> c.kind >> after;
+            c.reset = at(ms); c.poke = at(ms + after); c.fork = std::min(c.reset, c.poke);
+            cases.push_back(c);
+        }
+        std::sort(cases.begin(), cases.end(), [](const Case &a, const Case &b) { return a.fork < b.fork; });
+    }
+    size_t next_case = 0;
+    const Case *mine = nullptr;         // set in a copy
+    unsigned poked = 99;
+    uint32_t mouse = 0;
     for (;;) {
         if (!t.machine_reset && !released && cycle > 100) {
             released = cycle;
             fprintf(stderr, "CPU released at %.1f ms\n", cycle / MHZ / 1000);
             if (opt.count("--save") && num("--ms", 5) == 0) break;
         }
-        if (released && cycle - released >= length) break;
+        if (released && !mine) {
+            while (next_case < cases.size() && cycle - released >= cases[next_case].fork) {
+                const Case &c = cases[next_case++];
+                if (io) fflush(io);
+                if (fork() == 0) {
+                    mine = &c;
+                    io = fopen((c.name + ".io").c_str(), "w");
+                    last.clear(); repeats = 0; retired = 0; exceptions.clear();
+                    break;
+                }
+            }
+            if (!mine && !cases.empty() && next_case == cases.size()) break;
+        }
+        if (mine) {
+            const uint64_t now = cycle - released;
+            t.hold_reset = now >= mine->reset && now < mine->reset + at(0.1);
+            if (now >= mine->reset + at(num("--after-ms", 260))) break;
+            if (now == mine->poke && !mine->kind.empty()) poked = 0;
+            // tick: A2 bits 4 and 3 (packets on, one due), C3 the mode.
+            // adb: A2 bit 7, B3 and B4 the two addresses polled.
+            static const uint8_t pokes[2][3][2] = {{{0xC3, 3}, {0xA2, 0x18}, {0, 0}},
+                                                   {{0xB3, 0x30}, {0xB4, 0x20}, {0xA2, 0x80}}};
+            t.poke = 0;
+            if (poked < 3) {
+                const uint8_t *p = pokes[mine->kind == "adb"][poked++];
+                t.poke = p[0] != 0; t.poke_addr = p[0];
+                t.poke_data = p[0] == 0xA2 ? p[1] | (t.cuda_flags & 0xff) : p[1];
+            }
+            if (mine->kind == "adb" && now >= mine->poke && now % at(10) == 0) {
+                mouse ^= 1u << 24;
+                t.ps2_mouse = (mouse & 1u << 24) | 5 << 16 | 5 << 8 | 8;
+            }
+        } else if (released && cases.empty() && cycle - released >= length) break;
         if (cycle > 200'000'000 && !released) { fprintf(stderr, "no release\n"); return 1; }
         rng = rng * 1103515245 + 12345;
         const bool m = mem.step(t.mem_req, t.mem_ack, 12, rng >> 16);
@@ -212,7 +275,7 @@ int main(int argc, char **argv) {
                 fprintf(pcs, "%08x %08x\n", t.pc, t.insn);
                 ++lost_lines;
             }
-        } else if (released && ++quiet > 1'000'000) {
+        } else if (released && !t.machine_reset && ++quiet > 1'000'000) {
             fprintf(stderr, "nothing retired for 1M cycles, last %08x, debug %08x, bus %08x\n",
                     last_pc, t.debug, t.io_addr);
             break;
@@ -223,12 +286,16 @@ int main(int argc, char **argv) {
         t.sd_ack = host.out.ack; t.sd_buff_addr = host.out.addr;
         t.sd_buff_dout = host.out.dout; t.sd_buff_wr = host.out.wr;
     }
+    if (mine) fprintf(stderr, "%s: Cuda at %04x, flags %02x, TREQ %u. ", mine->name.c_str(), unsigned(t.cuda_addr),
+                      unsigned(t.cuda_flags & 0xff), unsigned(t.cuda_flags >> 8));
     const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     fprintf(stderr, "%.1f ms, %llu instructions, last pc %08x, msr %08x, %.2f Mcycles/s\n",
             released ? (cycle - released) / MHZ / 1000 : 0.0, (unsigned long long)retired, last_pc,
             t.msr, (cycle - begun) / wall / 1e6);
     if (io) fclose(io);
     if (pcs) fclose(pcs);
+    if (mine) { fflush(nullptr); _exit(0); }
+    while (wait(nullptr) > 0) {}
     if (opt.count("--save")) {
         VerilatedSave s;
         s.open(opt["--save"].c_str());
