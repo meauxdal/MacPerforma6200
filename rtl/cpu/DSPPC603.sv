@@ -702,11 +702,15 @@ typedef struct packed {
 	logic [4:0] cf_bi;
 	logic [1:0] cf_bh;
 } btb_meta_t;
-(* ramstyle = "no_rw_check" *) btb_meta_t btb_meta0 [BTB_SETS], btb_meta1 [BTB_SETS];
-(* ramstyle = "no_rw_check" *) logic [29:0] btb_target0 [BTB_SETS], btb_target1 [BTB_SETS];
-btb_meta_t btb_meta_ram0, btb_meta_ram1, btb_write_meta;
+// (A row read while it is written comes out as it was, tag and target alike:
+// what a read one cycle earlier gives. So nothing compares the two rows in
+// front of the hit, 75 MHz, and these RAMs must not be no_rw_check. A fold
+// entry read so is still good: it is dropped by its epoch, checked as it is
+// used, and never by being overwritten.)
+btb_meta_t btb_meta0 [BTB_SETS], btb_meta1 [BTB_SETS];
+logic [29:0] btb_target0 [BTB_SETS], btb_target1 [BTB_SETS];
+btb_meta_t btb_meta_ram0, btb_meta_ram1;
 logic [29:0] btb_target_ram0, btb_target_ram1;
-logic btb_forward0, btb_forward1;
 logic [BTB_SET_BITS-1:0] btb_read_idx;
 logic btb_read_valid;
 
@@ -822,35 +826,24 @@ logic [29:0] btb_target_hold0, btb_target_hold1;
 logic [BTB_SET_BITS-1:0] btb_hold_idx;
 wire [BTB_SET_BITS-1:0] btb_eff_idx = pred_hold ? btb_hold_idx : btb_read_idx;
 wire btb_fresh = btb_read_valid & (btb_eff_idx == btb_idx);
-// (the row as read, for what matters only if it hits: a row written as it was
-// read does not, so its forwarding is not needed there)
 btb_meta_t btb_meta_r0, btb_meta_r1;
 assign btb_meta_r0 = pred_hold ? btb_meta_hold0 : btb_meta_ram0;
 assign btb_meta_r1 = pred_hold ? btb_meta_hold1 : btb_meta_ram1;
-wire [$bits(btb_meta_t)-1:0] btb_meta_bits0 = pred_hold ? btb_meta_hold0 : btb_forward0 ? btb_write_meta : btb_meta_ram0;
-wire [$bits(btb_meta_t)-1:0] btb_meta_bits1 = pred_hold ? btb_meta_hold1 : btb_forward1 ? btb_write_meta : btb_meta_ram1;
-btb_meta_t btb_meta_q0, btb_meta_q1;
-assign btb_meta_q0 = btb_meta_bits0;
-assign btb_meta_q1 = btb_meta_bits1;
-assign btb_valid_q0 = btb_meta_q0.valid;
-assign btb_valid_q1 = btb_meta_q1.valid;
-// Each source's hit is compared on its own, the source then only selects
-// the bit: the RAM's row or the forwarded write (both from btb_read_idx),
-// or, while the fetch waits, last cycle's hit (same address, same rows;
-// a fold entry's epoch and MSR[IR] checked again from the held row).
+assign btb_valid_q0 = btb_meta_r0.valid;
+assign btb_valid_q1 = btb_meta_r1.valid;
+// The hit is compared from the RAM's row or, while the fetch waits, is last
+// cycle's (same address, same rows; a fold entry's epoch and MSR[IR] checked
+// again from the held row).
 function automatic logic btb_hit_of(input btb_meta_t m, input logic [BTB_TAGW-1:0] t,
                                     input logic [3:0] ep, input logic ir);
 	btb_hit_of = m.valid & (m.tag == t) & fold_ok(m, ep, ir);
 endfunction
 wire btb_fresh_rd = btb_read_valid & (btb_read_idx == btb_idx);
 logic btb_hit0_q, btb_hit1_q;
-// A row written as it was read is not forwarded: it does not hit (its
-// prediction waits for the next read; boot +0.07% cycles), so the next
-// fetch's target is not a three-way choice.
 wire btb_hit0 = pred_hold ? (btb_hit0_q & fold_ok(btb_meta_hold0, fold_epoch, msr[MSR_IR])) :
-                btb_fresh_rd & ~btb_forward0 & btb_hit_of(btb_meta_ram0, pc_f[31:BTB_SET_BITS+2], fold_epoch, msr[MSR_IR]);
+                btb_fresh_rd & btb_hit_of(btb_meta_ram0, pc_f[31:BTB_SET_BITS+2], fold_epoch, msr[MSR_IR]);
 wire btb_hit1 = pred_hold ? (btb_hit1_q & fold_ok(btb_meta_hold1, fold_epoch, msr[MSR_IR])) :
-                btb_fresh_rd & ~btb_forward1 & btb_hit_of(btb_meta_ram1, pc_f[31:BTB_SET_BITS+2], fold_epoch, msr[MSR_IR]);
+                btb_fresh_rd & btb_hit_of(btb_meta_ram1, pc_f[31:BTB_SET_BITS+2], fold_epoch, msr[MSR_IR]);
 wire btb_hit = btb_hit0 | btb_hit1;
 wire btb_way = btb_hit0 ? 1'b0 : btb_hit1 ? 1'b1 :
                (btb_fresh & ~btb_valid_q0) ? 1'b0 : (btb_fresh & ~btb_valid_q1) ? 1'b1 : btb_lru[btb_idx];
@@ -952,8 +945,8 @@ assign btb_new_meta = {btb_we, btb_wtag, btb_wcnt,                            //
                        cf_cand ? ex_insn[12:11] : ex_cf_bh};
 
 // The write lands a cycle after the commit that makes it, from registers (75
-// MHz: the row's choice, behind the branch's folding, was in front of the
-// compares below). It is a hint, and a sweep that starts meanwhile drops it.
+// MHz: the row's choice, behind the branch's folding, was in front of
+// the RAMs). It is a hint, and a sweep that starts meanwhile drops it.
 logic                    bw_we, bw_meta_we, bw_tgt_we, bw_way;
 logic [BTB_SET_BITS-1:0] bw_idx;
 btb_meta_t               bw_meta;
@@ -967,22 +960,9 @@ always_ff @(posedge clk) begin
 	bw_meta    <= btb_new_meta;
 	bw_tgt     <= btb_wtgt_data;
 end
-// Whether the row read was being written: the write's row and way are kept
-// for the read's cycle and compared there, from registers, beside the tags.
-logic                    fw_we0, fw_we1;
-logic [BTB_SET_BITS-1:0] fw_idx;
-always_ff @(posedge clk) begin
-	fw_we0 <= bw_meta_we & ~bw_way & ~reset;
-	fw_we1 <= bw_meta_we & bw_way & ~reset;
-	fw_idx <= bw_idx;
-end
-assign btb_forward0 = fw_we0 & (fw_idx == btb_read_idx);
-assign btb_forward1 = fw_we1 & (fw_idx == btb_read_idx);
-
 always_ff @(posedge clk) begin
 	// Read the predicted next set alongside the next fetch address, or the
-	// redirect's target set. Forward a colliding write; RAM collision data
-	// is unused.
+	// redirect's target set. A colliding write shows from the next read.
 	btb_meta_ram0 <= btb_meta0[btb_ridx];
 	btb_meta_ram1 <= btb_meta1[btb_ridx];
 	btb_target_ram0 <= btb_target0[btb_ridx];
@@ -990,13 +970,12 @@ always_ff @(posedge clk) begin
 	btb_read_idx <= btb_ridx;
 	btb_hit0_q <= btb_hit0;
 	btb_hit1_q <= btb_hit1;
-	btb_meta_hold0 <= btb_meta_q0;
-	btb_meta_hold1 <= btb_meta_q1;
+	btb_meta_hold0 <= btb_meta_r0;
+	btb_meta_hold1 <= btb_meta_r1;
 	btb_target_hold0 <= btb_target_q0;
 	btb_target_hold1 <= btb_target_q1;
 	btb_hold_idx <= btb_eff_idx;
 	btb_read_valid <= ~reset & ~btb_sweep;
-	btb_write_meta <= bw_meta;
 	if (btb_sweep) begin
 		btb_meta0[btb_sweep_idx] <= '0;
 		btb_meta1[btb_sweep_idx] <= '0;

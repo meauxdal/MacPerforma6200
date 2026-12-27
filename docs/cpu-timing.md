@@ -106,11 +106,13 @@ That fit is worse all the same, and one seed cannot say how much of it is the ch
 
 Not helped: `lr`, compared with the prediction in front of the same addresses (-1.352). Behind it, at 100 C and -40 C: the FPU's `r_c.rn` to `fin_result` (-0.933, -1.663), `completion_head` to `mo_dep_q` (-1.399, -1.112), `mem_unit.cp` to the data cache's RAM (-0.903, -0.465) and `ex_fdep` to `fpscr` (-0.787, -0.216).
 
-## The collision compare (next, not written)
+## The collision compare
 
-In the fit of 02751ba the worst path starts at the branch target buffer's collision compare: `fw_idx` against `btb_read_idx`, then `btb_forward0`, `btb_hit0`, and the choice of the next row. The compare and the forward take 3.5 of the path's 15.4 ns before the hit begins. Leaving out only the paths from the write's side (`fw_idx`, `btb_lru_idx`, `fw_we`) moves the worst slack from -2.837 to -2.798 at 100 C, because `btb_read_idx` enters the same compare. What the loop would have without the whole compare has not been measured.
+In the fit of 02751ba the worst path starts at the branch target buffer's collision compare: `fw_idx` against `btb_read_idx`, then `btb_forward0`, `btb_hit0`, and the choice of the next row. The compare and the forward take 3.5 of the path's 15.4 ns before the hit begins.
 
-Idea, from reading the code: the compare exists only because the RAMs are marked `no_rw_check`, so a row read while it is written is undefined. If they return the old row instead (an M10K can, with one clock), a collision gives what a read one cycle earlier would have given, and the compare can leave the hit altogether. To check: the fold entries, which EX does not verify, across an epoch's change; the choice of the way written, which uses the forwarded valid bit; and the cycle counts, which may move a little.
+The compare existed because the RAMs were `no_rw_check`: a row read while it was written was undefined, so it was made to miss. The RAMs now give the row as it was, which is what a read one cycle earlier gives, and the compare and the forwarded row are gone. Quartus already builds 70 other RAMs of this design that way (`OLD_DATA`). Tag and target are written in the same cycle, so the old pair belongs together. A fold entry, which EX does not verify, ends by its epoch, and the hit still checks that as the row is used.
+
+The regression passes. Its cycle counts change by +0.003% in total: 37 of 77 runs are identical, the rest lie between -0.46% and +0.23%. The machine's first 500 ms in simulation are identical to 02751ba's, so no collision changes anything there. Not fitted yet, and the gain is not known: the rest of the loop, from the RAMs' tags through the same hit, stays. In the next fit, check that the map report gives `btb_meta*` and `btb_target*` as `OLD_DATA`.
 
 ## The next cut
 
