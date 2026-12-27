@@ -146,11 +146,23 @@ The Dec 27 11:05 fit of 16bf757 (seed 1, slow 100 °C) reached 65.96 MHz, −1.8
 - **Forwarded rB to CR** (−1.538 ns). Compare the six distinct pairs of possible sources in parallel. The forwarding selects choose equality. For A greater than B use the inverse carry from B − A, flipping the order for opposite signs in a signed compare.
 - **Completion to cached translation validity** (−1.440 ns). A far redirect masks all four entries together. Clear the stored bits at the following edge, keeping a new install then. Request cancellation and the cycle when a translation stops matching are unchanged.
 
-The full CPU regression matches 16bf757's output byte for byte. Simulation checks the bank reads, comparison and effective valid bits against the original behavior. All 1,024 SPR numbers also matched the old decode and bank index in an isolated test. Quartus 17 elaborates the CPU. The timing and area cost of the parallel compares and wider SPR select remain unmeasured.
+The full CPU regression matches 16bf757's output byte for byte. Simulation checks the bank reads, comparison and effective valid bits against the original behavior. All 1,024 SPR numbers also matched the old decode and bank index in an isolated test. Quartus 17 elaborates the CPU.
+
+The Dec 27 12:37 fit of bd16e7f (seed 1, slow 100 °C) reached 67.06 MHz, −1.578 ns setup, +0.244 ns hold, −168.224 ns total setup slack, 407 failing endpoints and 34,321 ALMs. The SPRG/BAT selects to MEM pass by 0.493 ns (LR still misses by 0.414 ns), forwarded B to CR by 1.459 ns and fo_head to the MMU redirect bit by 3.521 ns.
+
+## Exception control, FPU completion and branch prediction
+
+Three sources accounted for 320 of the 407 endpoint failures in that fit.
+
+- **Exception control** (76 from `ex_dec.cop`, −1.578 ns to SRR0). Decode dcbz in ID and test the live HID0 in EX. Combine the FP trap request with the other exception causes directly. The FP trap itself still requires the operation to complete.
+- **FPU completion** (192 from `fin_v`, −1.095 ns to SPRG). Register queue ownership alongside the answer. If the head is waiting for FP, the next answer belongs to it because the unit answers in order. Keep the slot FIFO for writing results that arrive before their entries can pop.
+- **Branch prediction** (52 from `cr_q`, −1.242 ns to BTB metadata). Decode both CR outcomes in ID, test CTR against one in EX and prepare both possible BTB read rows in parallel. The branch still sees the preceding operation's CR update.
+
+The full regression output matches bd16e7f byte for byte, including cycle counts. Simulation checks the new decisions against the previous expressions and Quartus 17 elaborates the CPU. Timing and area await a fit.
 
 ## The next cut
 
-Cut 1 is in 90424db. None of the others is written. The list comes from reading those paths cell by cell, in the order of what it should gain.
+Cut 1 is in 90424db. Cut 5 is implemented above. The list below records the original proposals in their estimated order of gain.
 
 1. **The forwarded address (the hub).** `fq_a_wb & ~ea_held` is a gate with a fan-out of about 100 in front of every address bit. Register that select itself: its next value is ID's WB match as an operation enters EX, or EX's own match unless its operands are captured in this cycle. That should take a level and about 1.7 ns off every path that starts there.
 2. **The request into `dcache.r_v`.** Six levels follow the page matches. Give the cache the four matches, each already gated by its entry's ok, and make `r_v` one function: early terms, or a direct request it can take and any of the four.

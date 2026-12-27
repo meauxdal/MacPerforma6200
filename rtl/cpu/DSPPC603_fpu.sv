@@ -80,7 +80,8 @@ module DSPPC603_fpu
 
 	output logic        resp_valid,
 	output logic        resp_own,     // resp_valid, and the answer is the one the requester waits for (req_own)
-	output logic        resp_back,    // ... and that it is no move or select, from the state alone: the queue's live pop
+	output logic        resp_back,    // answer from the back end, excluding simple operations
+	output logic        resp_queued,  // answer for the completion queue, registered with fin_v
 	input  logic        resp_ready,
 	output logic [63:0] result,
 	output logic        result_we,
@@ -1293,8 +1294,12 @@ always_ff @(posedge clk) begin
 	end
 
 	// ---- the answer ----------------------------------------------------------
-	if (resp_ready) fin_v <= 1'b0;
+	if (resp_ready) begin
+		fin_v <= 1'b0;
+		resp_queued <= 1'b0;
+	end
 	if (~hold & v_r) begin
+		resp_queued <= ~r_c.own;
 		fin_v       <= 1'b1;
 		fin_own     <= r_c.own;
 		fin_en      <= r_c.en;
@@ -1308,6 +1313,7 @@ always_ff @(posedge clk) begin
 		if (r_c.sp) sp_r <= sp_r + 2'd1;
 	end
 	if (hand_cmp) begin
+		resp_queued   <= 1'b0;
 		fin_v         <= 1'b1;
 		fin_own       <= 1'b1;
 		fin_compare   <= 1'b1;
@@ -1317,6 +1323,7 @@ always_ff @(posedge clk) begin
 		fin_cmp_cr    <= cmp_cc;
 	end
 	if (hand_sp) begin
+		resp_queued <= ~f_c.own;
 		fin_v       <= 1'b1;
 		fin_own     <= f_c.own;
 		fin_en      <= f_c.en;
@@ -1329,6 +1336,7 @@ always_ff @(posedge clk) begin
 		fin_den     <= 1'b0;
 	end
 	if (hand_rsq) begin
+		resp_queued <= ~f_c.own;
 		fin_v       <= 1'b1;
 		fin_own     <= f_c.own;
 		fin_en      <= f_c.en;
@@ -1426,6 +1434,7 @@ always_ff @(posedge clk) begin
 		sp_w     <= 2'd0;
 		sp_r     <= 2'd0;
 		{v_m, v_a, v_n, v_r, fin_v} <= 5'd0;
+		resp_queued <= 1'b0;
 		lzc_q    <= 2'd0;
 		shf_q    <= 1'b0;
 		hold_q   <= 1'b0;

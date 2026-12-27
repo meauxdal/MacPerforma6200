@@ -364,6 +364,8 @@ typedef struct packed {
 	logic bad;              // drops the instruction whatever it does: a failed fetch, illegal, privileged, FP off
 	logic tmiss;            // the fetch did not go to a bc's or b's target
 	logic word;             // an access that must be word-aligned (x_align_w)
+	logic zero;             // dcbz: check HID0 in EX
+	logic br_set, br_clear; // branch permitted for each value of the selected CR bit
 } exq_t;
 exq_t        exq;
 logic [31:0] ex_btgt;       // that target
@@ -591,7 +593,9 @@ always_ff @(posedge clk)
 /* synthesis translate_on */
 // (the queue's turn when its head's result is there, whether or not MEM has
 // room: without it neither goes)
-wire   cq_head_rdy = ~completion_fp_pend[completion_head] | cq_live;
+// Answers arrive in order. If the head is pending, the next answer is its own.
+wire   cq_head_pending = completion_fp_pend[completion_head];
+wire   cq_head_rdy = ~cq_head_pending | fpu_resp_q;
 assign ex_go = ex_order_ready | (exq.pass & ~cq_rc_pend & ~cq_head_rdy);
 wire ex_ready  = ~ex_valid | (ex_regular_done & mem_room & ex_go) | completion_push_ex;
 // EX's payload goes into MEM's newer slot (decided before the abort and
@@ -814,11 +818,12 @@ wire [BTB_SET_BITS-1:0] btb_idx = btb_index(pc_f);
 // here either way (its first word goes unpredicted, as before).
 // Whether EX redirects is decided for a taken and for an untaken branch
 // apart: the branch decision (the CR bit, late) then only picks one of the
-// two. With the three rows that is six inputs to each address bit, one LUT,
-// so all of them are kept apart.
+// two. Finish both row choices beside the CR reduction so its result
+// drives only the final two-way mux at the RAMs.
 (* keep = "true" *) logic btb_rd_tgt, btb_rd_seq;
-wire [BTB_SET_BITS-1:0] btb_ridx = br_taken ? (btb_rd_tgt ? btb_tgt_idx : btb_ahead_idx) :
-                                              (btb_rd_seq ? btb_seq_idx : btb_ahead_idx);
+(* keep = "true" *) wire [BTB_SET_BITS-1:0] btb_taken_row = btb_rd_tgt ? btb_tgt_idx : btb_ahead_idx;
+(* keep = "true" *) wire [BTB_SET_BITS-1:0] btb_fall_row = btb_rd_seq ? btb_seq_idx : btb_ahead_idx;
+wire [BTB_SET_BITS-1:0] btb_ridx = br_taken ? btb_taken_row : btb_fall_row;
 // The rows are read ahead for the predicted next address without waiting
 // for the fetch's grant; when the fetch then waited (pred_hold), the rows of
 // the address still being fetched come from these registers instead.
@@ -1601,13 +1606,12 @@ always_ff @(posedge clk) begin
 	fpu_fex_ok_q <= fpu_resp_own & ~ex_leave & ~id_to_ex & ~fpu_flush & ~reset;
 	fpu_fex_q    <= fpu_fex;
 end
-// (the queue's answer from the unit's state alone: a simple operation's answer,
-// behind EX's stall through its request, was in front of the queue's live pop
-// and so of FPSCR; the 66 MHz work, 2026-10-24. A simple operation is only
-// answered with the back idle, so the order FIFO is empty then: checked below)
 logic        fpu_resp_back;
-wire         fpu_resp_q  = fpu_resp_back & ~fpu_resp_own;
+logic        fpu_resp_q;   // registered alongside the unit's answer
 /* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & (fpu_resp_q != (fpu_resp_back & ~fpu_resp_own)))
+		$fatal(1, "registered queued response differs from answer ownership");
 always_ff @(posedge clk)
 	if (~reset & fpu_resp_q & (fo_count == 4'd0))
 		$fatal(1, "the FPU answers a queued operation that is not in the order FIFO");
@@ -1672,7 +1676,7 @@ DSPPC603_alu completion_alu
 );
 assign completion_pop = (completion_older_count != 4'd0) &
                         ~(completion_exec_valid & (completion_exec_slot == completion_head)) &
-                        (~completion_fp_pend[completion_head] | cq_live) &
+                        cq_head_rdy &
                         (mem_room_free | mem_room_pass) & ~mem_fault & ~reset;
 // (from the decodes, not the pushes: while EX holds an FP operation that
 // may leave into the queue, no admission from ID is made, so the pushed
@@ -1690,7 +1694,12 @@ wire        cq_pop_fp    = completion_pop & completion_queue[completion_head].fp
 // the unit's answer for the head entry pops it in the answer's own cycle,
 // with the live result (as EX's leave took the answer before the queue):
 // the head's fields are then the unit's outputs
-wire        cq_live      = fpu_resp_q & (fo_slot[fo_head] == completion_head);
+wire        cq_live      = fpu_resp_q & cq_head_pending;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & fpu_resp_q & (cq_head_pending != (fo_slot[fo_head] == completion_head)))
+		$fatal(1, "queued FPU answer disagrees with the pending head");
+/* synthesis translate_on */
 wire [63:0] cq_h_value   = cq_live ? fpu_result  : completion_queue[completion_head].value;
 wire        cq_h_we      = cq_live ? fpu_result_we : completion_queue[completion_head].we;
 wire [31:0] cq_h_set     = cq_live ? fpu_set     : completion_queue[completion_head].set;
@@ -1905,6 +1914,11 @@ wire id_rot2 = ~(seq_nop | seq_cr_op) & (id_dec.unit == UNIT_ALU) & (id_dec.ic.a
 wire id_2nd  = id_rot2 | (id_uop.trap | (id_uop.str_bytes != 7'd0) | srin_of(id_uop)) | (id_uop.fpscr_wr & (id_uop.unit != UNIT_FPU));
 wire [31:0] id_br_base = id_dec.br_aa ? 32'd0 : id_pc;
 function automatic exq_t exq_of(input dec_t d);   // (d: ID's operation; the rest is the instruction's)
+	logic [4:0] bo;
+	bo = id_cf ? id_cf_bo : d.bo;
+	exq_of.br_set   = (id_cf | (d.br != BR_NONE)) & (bo[4] | bo[3]);
+	exq_of.br_clear = (id_cf | (d.br != BR_NONE)) & (bo[4] | ~bo[3]);
+	exq_of.zero = (d.cop == CK_ZERO);
 	exq_of.is_int = (d.unit == UNIT_ALU) | (d.unit == UNIT_MUL) | (d.unit == UNIT_DIV);
 	exq_of.is_fpu = (d.unit == UNIT_FPU);
 	exq_of.use_b  = d.rb_rd & ~d.b_imm;
@@ -2339,6 +2353,7 @@ DSPPC603_fpu #(.OPERAND_REG (FPU_OPERAND_REG)) fpu
 	.fpscr_in   (fpscr),
 	.resp_valid (fpu_resp),
 	.resp_back  (fpu_resp_back),
+	.resp_queued (fpu_resp_q),
 	.resp_own   (fpu_resp_own),
 	.resp_ready (fpu_resp_ready),
 	.result     (fpu_result),
@@ -2426,9 +2441,14 @@ wire [4:0]  br_bo    = ex_cf ? ex_cf_bo : ex_dec.bo;
 wire        cr_bit   = |(cr & ex_cr_select);
 wire [31:0] ctr_m1   = ctr - 32'd1;
 wire        br_count = is_br & ~ex_dec.bo[2];
-wire        ctr_ok   = br_bo[2] | ((ctr_m1 != 32'd0) ^ br_bo[1]);
-wire        cond_ok  = br_bo[4] | (cr_bit == br_bo[3]);
-assign br_taken = (is_br | ex_cf) & ctr_ok & cond_ok;
+wire        ctr_ok   = br_bo[2] | ((ctr != 32'd1) ^ br_bo[1]);
+assign br_taken = ctr_ok & (cr_bit ? exq.br_set : exq.br_clear);
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & ex_valid & (br_taken != ((is_br | ex_cf) &
+	    (br_bo[2] | ((ctr_m1 != 32'd0) ^ br_bo[1])) & (br_bo[4] | (cr_bit == br_bo[3])))))
+		$fatal(1, "branch decision differs from BO, CTR and CR");
+/* synthesis translate_on */
 
 always_comb begin
 	case (br_kind)
@@ -2839,7 +2859,7 @@ wire x_sc     = is_sys & (ex_dec.sys == SYS_SC);
 wire x_trap   = is_int & ex_dec.trap & trap_hit_q;
 // the effective address: the adder's sum on its own (every memory access is
 // an add), ahead of the result mux the rotator feeds too; for dcbz, the line
-wire        ex_zero = (ex_dec.cop == CK_ZERO);
+wire        ex_zero = exq.zero;
 // The memory request's effective address from EX's operand registers alone
 // (the 66 MHz work, 2026-10-24): the forwarding muxes and their routing were
 // in front of the adder, the MMU's page compare, the cache's request and so
@@ -2918,13 +2938,17 @@ assign ex_abort = ex_abort_na | x_align_w;   // the instruction has no effect
 // completes, then traps
 // (an FP operation's FEX from the FPU's registered answer: with traps
 // enabled it answers from S_DONE, so the rounding is never in this path)
-wire x_fpen   = ~ex_abort & ex_dec.fpscr_wr & (is_fpu ? fpu_fex_q : fsys_fpscr_q[30]) & fp_trap_on;
-assign ex_exc = ex_abort | x_fpen;
+wire fp_exception = ex_dec.fpscr_wr & (is_fpu ? fpu_fex_q : fsys_fpscr_q[30]) & fp_trap_on;
+wire x_fpen   = ~ex_abort & fp_exception;
 // ... without a misaligned address, which an operation that sets FEX cannot have
-assign ex_exc_na = ex_abort_na | (ex_dec.fpscr_wr & (is_fpu ? fpu_fex_q : fsys_fpscr_q[30]) & fp_trap_on);
+assign ex_exc_na = ex_abort_na | fp_exception;
+assign ex_exc = ex_exc_na | x_align_w;
 /* synthesis translate_off */
 always_ff @(posedge clk)
-	if (~reset & ex_leave & (ex_exc != (ex_exc_na | x_align_w)))
+	if (~reset & ex_valid & (ex_zero != (ex_dec.cop == CK_ZERO)))
+		$fatal(1, "registered dcbz decode differs");
+always_ff @(posedge clk)
+	if (~reset & ex_leave & (ex_exc != (ex_abort | x_fpen)))
 		$fatal(1, "the exception without the address's part differs");
 /* synthesis translate_on */
 
