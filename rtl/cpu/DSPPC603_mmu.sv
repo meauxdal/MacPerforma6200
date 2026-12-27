@@ -484,9 +484,11 @@ end
 wire i_xl_fresh = ixl_valid_q & i_xl_match;
 /* synthesis translate_off */
 logic [19:0] ixl_page_q;
+logic        ixl_armed;      // (a machine's reset is registered: a clock comes before it)
 always_ff @(posedge clk) begin
 	ixl_page_q <= i_page_q;
-	if (~reset & (i_xl_match != (ixl_page_q == i_addr[31:12])))
+	if (reset) ixl_armed <= 1'b1;
+	if (~reset & (ixl_armed === 1'b1) & (i_xl_match != (ixl_page_q == i_addr[31:12])))
 		$fatal(1, "registered instruction page match differs from the fetch PC");
 end
 /* synthesis translate_on */
