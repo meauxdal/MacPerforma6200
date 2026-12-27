@@ -48,3 +48,4 @@ obj_dir*
 
 # CPU-only fits
 /syn/build/
+HANDOFF.md
