@@ -795,10 +795,8 @@ wire [BTB_SET_BITS-1:0] btb_idx = btb_index(pc_f);
 // candidates' rows are indexed in parallel; the late taken/redirect
 // decision only selects. An exception's vector reads an unrelated set and
 // goes unpredicted, as before.
-wire [BTB_SET_BITS-1:0] btb_tgt_idx = btb_index(br_target);
-wire [BTB_SET_BITS-1:0] btb_seq_idx = btb_index(ex_seq);
-// (kept apart, so that the redirect is the last choice in front of the RAMs)
-(* keep = "true" *) wire [BTB_SET_BITS-1:0] btb_redir_idx = br_taken ? btb_tgt_idx : btb_seq_idx;
+(* keep = "true" *) wire [BTB_SET_BITS-1:0] btb_tgt_idx = btb_index(br_target);
+(* keep = "true" *) wire [BTB_SET_BITS-1:0] btb_seq_idx = btb_index(ex_seq);
 // (the next fetch's row from each source's own index, the prediction then
 // choosing among the indices rather than among the addresses: the BTB's
 // and ITT's read-ahead from the RAMs' compares is the fetch's loop)
@@ -808,8 +806,13 @@ wire [BTB_SET_BITS-1:0] btb_seq_idx = btb_index(ex_seq);
 // room, the cache's answer, and was in front of the RAMs' address): the
 // fetches meanwhile are the ones it kills. A fault's vector gets no row
 // here either way (its first word goes unpredicted, as before).
-logic btb_rd_redir;
-wire [BTB_SET_BITS-1:0] btb_ridx = btb_rd_redir ? btb_redir_idx : btb_ahead_idx;
+// Whether EX redirects is decided for a taken and for an untaken branch
+// apart: the branch decision (the CR bit, late) then only picks one of the
+// two. With the three rows that is six inputs to each address bit, one LUT,
+// so all of them are kept apart.
+(* keep = "true" *) logic btb_rd_tgt, btb_rd_seq;
+wire [BTB_SET_BITS-1:0] btb_ridx = br_taken ? (btb_rd_tgt ? btb_tgt_idx : btb_ahead_idx) :
+                                              (btb_rd_seq ? btb_seq_idx : btb_ahead_idx);
 // The rows are read ahead for the predicted next address without waiting
 // for the fetch's grant; when the fetch then waited (pred_hold), the rows of
 // the address still being fetched come from these registers instead.
@@ -2511,7 +2514,15 @@ always_ff @(posedge clk)
 	if (~reset & redir & ~redir_far & (~redir_br | (next_pc != redir_pc)))
 		$fatal(1, "a branch's redirect did not reach the fetch");
 /* synthesis translate_on */
-assign btb_rd_redir = ex_valid & ex_last & (is_rfi | is_mtmsr | is_xlate | pc_miss);
+wire   btb_rd_far = is_rfi | is_mtmsr | is_xlate;
+assign btb_rd_tgt = ex_valid & ex_last & (btb_rd_far | tgt_miss);
+assign btb_rd_seq = ex_valid & ex_last & (btb_rd_far | (~ex_fold & seq_miss));
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & (btb_ridx != ((ex_valid & ex_last & (btb_rd_far | pc_miss)) ?
+	              btb_index(br_taken ? br_target : ex_seq) : btb_ahead_idx)))
+		$fatal(1, "the branch target buffer's row differs from the redirect's");
+/* synthesis translate_on */
 
 // Teach the branch target buffer: a taken branch is entered or strengthened,
 // one that was not taken is weakened, and an entry that fired for something

@@ -54,7 +54,7 @@ Built by `syn/core.sh`, seed 1. The slack is the worst setup slack of the machin
 | 7d69df2 | 75 MHz | -2.290 | 574 endpoints, register retiming off. The table below. It boots System 7.5.5 on hardware. |
 | 863799f | 75 MHz | -2.639 | 525 endpoints at 100 C (404 at -40 C, worst -2.463). The forwarded address into the memory unit's state, then `dcache.r_addr` at -1.827. Outside the CPU, the floppy decoder's cylinder into its memory address, -2.346 at -40 C. |
 | 90424db | 75 MHz | -2.810 | 658 endpoints at 100 C (344 at -40 C, worst -2.152). The grant below works: the memory unit's state fails only at -40 C, by 0.018, and `dcache.r_addr` by 0.469. The worst is now EX leaving: 447 of the 658 have their worst path from `mem_unit.cp` or `dcache.r_sure`. The floppy decoder is at -1.980 at -40 C. |
-| ebcaecf | 75 MHz | -2.005 | The best 75 MHz fit so far: total negative slack -138.120, from -454.163. The 20 worst paths, -2.005 to -1.704, all go from the CR (`cr_q`, `cr0_nz`) to the branch target buffer's RAM addresses: the branch decision choosing the redirect's row. The report covers those 20 at 100 C only; the rest and -40 C were not looked at. |
+| ebcaecf | 75 MHz | -2.005 | The best 75 MHz fit so far: total negative slack -138.120, from -454.163. The 20 worst paths, -2.005 to -1.704, all go from the CR (`cr_q`, `cr0_nz`) to the branch target buffer's RAM addresses: the branch decision choosing the redirect's row. In all, 316 endpoints fail at 100 C and 191 at -40 C (worst -1.999); 117 of the 316 are those RAM addresses. Outside the CPU, the floppy's `tcnt` is at -0.384. |
 
 Families of the 75 MHz build, worst slack of each. The counts are the coordinator's and count paths, not endpoints:
 
@@ -94,6 +94,14 @@ In 90424db the worst path went from `mem_unit.cp` or `dcache.r_sure` through MEM
 The regression passes. Its cycle counts change by +0.024% in total: 42 of 75 runs are identical, and the largest change is +1.6% in an interrupt test that also ran 1.1% more instructions. Behind these at 100 C come `fpscr` (-1.842, also from `ex_leave`), `fq_b_mem_r` to `rot_res_q` (-1.766), `btb_read_idx` to the MMU's RAM (-1.692) and `ea_wb_a` to `dcache.r_wide_ok` (-1.436).
 
 Outside the CPU, the floppy encoder and decoder register the block numbers they compute from the cylinder and the side. In lockstep with the old modules over a whole 800K disk, and samples of the 400K, 720K and 1.44 MB formats, every output was the same in every clock.
+
+## The branch decision
+
+In ebcaecf the worst path went from the CR bit through `br_taken`, then the redirect decision (`btb_rd_redir`), then the choice of the row, to the branch target buffer's RAM addresses. Of the 118 detailed paths behind `br_taken` at 100 C, 84 went through the redirect decision and 34 straight into the choice.
+
+The redirect is now decided for a taken and for an untaken branch apart (`btb_rd_tgt`, `btb_rd_seq`), and `br_taken` only picks one of the two. With the three rows (target, sequential, predicted) each address bit is a function of six signals, one LUT, so the predicted row gets no further level. An assertion compares the row with the old expression. The regression passes with identical cycle counts, and the machine's first 500 ms in simulation are identical to ebcaecf's. It has not been fitted.
+
+Not helped: `lr`, compared with the prediction in front of the same addresses (-1.352). Behind it, at 100 C and -40 C: the FPU's `r_c.rn` to `fin_result` (-0.933, -1.663), `completion_head` to `mo_dep_q` (-1.399, -1.112), `mem_unit.cp` to the data cache's RAM (-0.903, -0.465) and `ex_fdep` to `fpscr` (-0.787, -0.216).
 
 ## The next cut
 
