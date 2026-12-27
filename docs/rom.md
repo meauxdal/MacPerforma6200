@@ -103,7 +103,7 @@ A reset from the menu sometimes fails until the core is loaded again (hardware, 
 | A10 | 13-inch | 31 | 0 |
 | A11 | 13-inch | 28 | 0 |
 
-They came at random moments from the ROM's start to the running Finder. At 16-inch every reset moves the dot clock's PLL to 30.24 MHz and back. The first 41 on A09 checked the frame buffer and that frames arrived, not the picture's contents. So neither Mac OS running, nor the PLL, nor A10's timing misses make it fail often on this machine. Still open: the build and the machine it was seen on, 16-inch on A10 and A11, a reset with a disk transfer known to be under way, and one after the machine has run for long.
+They came at random moments from the ROM's start to the running Finder. At 16-inch every reset moves the dot clock's PLL to 30.24 MHz and back. The first 41 on A09 checked the frame buffer and that frames arrived, not the picture's contents. So neither Mac OS running, nor the PLL, nor A10's timing misses make it fail often on this machine. It was seen on the bedroom MiSTer, on a build nobody noted, and is set aside until it shows up again. Not tried: that machine, 16-inch on A10 and A11, a reset with a disk transfer known to be under way, and one after the machine has run for long.
 
 The simulation does not cover a reset with Mac OS running (its RAM, disk transfers under way, the video PLL, which the simulator does not have), or the timing misses of the test builds. PRAM also survives a reset but not a new load without a PRAM image, so "Clear PRAM and reset" on a machine that failed to come back tells whether its contents are the cause.
 

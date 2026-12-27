@@ -6,7 +6,7 @@ A core for the 75 MHz PowerPC 603 Macintosh of 1995, on the DE10-Nano. It is in 
 
 - **On a MiSTer**: boots System 7.5.5 from an IDE disk to the Finder, at the real machine's 75 MHz in test builds (A06), and at 60 MHz with all timing met (A03). Video, sound, keyboard, mouse, SCSI disks, the CD-ROM and the floppy drive work in first tests, and it scores [ten to fourteen times a Quadra 605](docs/performance.md) in Speedometer's native benchmark mix. See the end of [docs/rom.md](docs/rom.md) for what was tried and how to make a disk that starts.
 - **CPU timing**: the unmodified CPU reached 66.5 MHz by itself and now reaches about 70. The whole core misses 75 MHz by 2.3 ns; [docs/cpu-timing.md](docs/cpu-timing.md) has the work in progress. `CPU_60MHZ` or `CPU_66MHZ` in the QSF builds at a lower clock.
-- **Known problem, low priority**: a reset from the menu does not always bring the machine back, and the core then has to be loaded again (seen on hardware 2026-12-26). The cause is not known; [docs/rom.md](docs/rom.md#the-menus-reset) has what was ruled out.
+- **Seen on 2026-12-26 and dropped**: a reset from the menu sometimes left a black screen until the core was loaded again (the bedroom MiSTer). 128 resets on the other MiSTer all came back, so it is set aside until it shows up again; [docs/rom.md](docs/rom.md#the-menus-reset) has what was ruled out.
 - **Untested on hardware**: CD audio, the serial port, a PRAM image.
 - **Not there yet**: sound input, the video input.
 
