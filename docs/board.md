@@ -19,7 +19,7 @@ A device sees `bus_valid` with address, byte enables and data until it answers w
 - **Interrupts**: the 68K levels are SCC 4, VIA2 2 and VIA1 1. Any change of level, a drop to zero included, interrupts the PPC until it is acknowledged at `5300001F`.
 - **VIA2 slot lines**: bit 6 is Valkyrie's blanking interrupt, bit 4 the IDE disk.
 - **Time**: VIA1's CA1 gets 60 Hz, the 603's time base 9.3568 MHz, a quarter of the bus clock.
-- **Cuda**: firmware 341S0788 (2.37). A real 6200 has 341S0060 (2.40), which answered the ROM's first commands the same way in an early trial.
+- **Cuda**: firmware 341S0788 (2.37). A real 6200 has 341S0060 (2.40), which answered the ROM's first commands the same way in an early trial. Soft power is modelled: PA0 switches the main supply, PB0 senses it, and the menu's reset is the power key on PA2.
 - **I²C**: DFAC II at `6F` keeps registers only; Valkyrie's dot clock is at `28`.
 
 ## Donors and acceptance checks

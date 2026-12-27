@@ -4,11 +4,13 @@
 //          [--resets FILE]
 // The disk image is read into memory; writes to it are not saved.
 // --resets forks a copy of the running machine for each line of FILE,
-//     NAME RESET_MS [tick|adb AFTER_MS]
+//     NAME RESET_MS [tick|adb|off AFTER_MS]
 // and holds the machine (not power) in reset for 0.1 ms at RESET_MS. AFTER_MS
 // from there (it may be negative) Cuda gets what Mac OS switches on: tick, its
-// one-second packets with one due now; adb, autopoll and a moving mouse. Each
-// copy runs --after-ms (260) more and writes its device accesses to NAME.io.
+// one-second packets with one due now; adb, autopoll and a moving mouse; off,
+// the Mac's Shut Down (with AFTER_MS negative; the start then takes 1.5 s).
+// Each copy runs --after-ms (260) more and writes its device accesses to
+// NAME.io.
 // Times count from the CPU's release. --io writes one line per device access
 // in the format of the MAME reference's trace, repeats folded.
 #include "Vsim_top.h"
@@ -178,6 +180,7 @@ int main(int argc, char **argv) {
     size_t next_case = 0;
     const Case *mine = nullptr;         // set in a copy
     unsigned poked = 99;
+    bool in_reset = false;
     uint32_t mouse = 0;
     for (;;) {
         if (!t.machine_reset && !released && cycle > 100) {
@@ -198,6 +201,11 @@ int main(int argc, char **argv) {
             }
             if (!mine && !cases.empty() && next_case == cases.size()) break;
         }
+        if (mine && bool(t.machine_reset) != in_reset) {
+            in_reset = t.machine_reset;
+            fprintf(stderr, "%s: %.1f ms, reset %s\n", mine->name.c_str(),
+                    (cycle - released) / MHZ / 1000, in_reset ? "on" : "off");
+        }
         if (mine) {
             const uint64_t now = cycle - released;
             t.hold_reset = now >= mine->reset && now < mine->reset + at(0.1);
@@ -208,6 +216,14 @@ int main(int argc, char **argv) {
             static const uint8_t pokes[2][3][2] = {{{0xC3, 3}, {0xA2, 0x18}, {0, 0}},
                                                    {{0xB3, 0x30}, {0xB4, 0x20}, {0xA2, 0x80}}};
             t.poke = 0;
+            if (mine->kind == "off") {
+                // Address 0 puts the power-off command into Cuda's main loop
+                // or, at the reset, takes it out.
+                poked = 99;
+                t.poke = now == mine->poke || now == mine->reset;
+                t.poke_addr = 0;
+                t.poke_data = now == mine->poke;
+            }
             if (poked < 3) {
                 const uint8_t *p = pokes[mine->kind == "adb"][poked++];
                 t.poke = p[0] != 0; t.poke_addr = p[0];

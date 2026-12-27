@@ -137,7 +137,7 @@ module perf6200 #(
         .clk, .reset, .bus_valid, .bus_we, .bus_addr, .bus_be, .bus_wdata,
         .selected(via_selected), .ready(via_ready), .rdata(via_rdata),
         .pa_in(8'h80), .pb_in(8'h08), .ca1(tick60), .ca2(1'b1), .cb1(1'b1), .cb2(1'b1),
-        .pa_out(via1_pa), .pb_out(), .cuda_enable(1'b1), .cuda_power_reset(power_reset),
+        .pa_out(via1_pa), .pb_out(), .cuda_enable(1'b1), .cuda_power_reset(power_reset), .cuda_start(hold_reset),
         .cuda_treq(), .cuda_cb1(), .cuda_cb2(), .cuda_host_reset_n, .cuda_nmi_n(nmi_n),
         .cuda_i2c_scl(i2c_scl), .cuda_i2c_sda(i2c_sda), .i2c_sda_release,
         .timestamp, .pram_h_we, .pram_h_addr, .pram_h_wdata, .pram_h_rdata,

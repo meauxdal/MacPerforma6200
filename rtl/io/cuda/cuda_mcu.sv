@@ -225,8 +225,7 @@ always @(posedge clk) begin
                 13'h0000: pa_latch <= cpu_wdata;
                 13'h0001: pb_latch <= cpu_wdata;
                 13'h0002: pc_latch <= cpu_wdata[3:0];
-                // CUDA PFW on PA0 remains an input regardless of DDRA writes.
-                13'h0004: pa_ddr <= cpu_wdata & 8'hFE;
+                13'h0004: pa_ddr <= cpu_wdata;
                 13'h0005: pb_ddr <= cpu_wdata;
                 13'h0006: pc_ddr <= cpu_wdata[3:0];
                 13'h0007: pll_ctrl <= cpu_wdata & 8'h7F;

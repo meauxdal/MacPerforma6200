@@ -8,7 +8,7 @@ module tb_primetime;
     wire selected, ready, irq;
     wire [31:0] rdata;
     wire [7:0] pa_out, pb_out;
-    logic cuda_enable = 0, cuda_power_reset = 1;
+    logic cuda_enable = 0, cuda_power_reset = 1, cuda_start = 0;
     wire cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n;
     wire cuda_i2c_scl, cuda_i2c_sda, cuda_nmi_n, pram_wr_stb, cuda_storage_ready;
     logic i2c_sda_release = 1, pram_h_we = 0;

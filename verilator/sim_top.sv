@@ -71,7 +71,11 @@ module sim_top (
         .pram_h_rdata(), .pram_wr_stb(), .ps2_key, .ps2_mouse);
 
     always @(posedge clk)
-        if (poke) dut.board.io.cuda_host.cuda.board.mcu.ram[poke_addr - 9'h090] <= poke_data;
+        if (poke && poke_addr == 9'd0)      // JSR $187B at $101B, or its own code
+            {dut.board.io.cuda_host.cuda.board.mcu.rom[13'h11b],
+             dut.board.io.cuda_host.cuda.board.mcu.rom[13'h11c],
+             dut.board.io.cuda_host.cuda.board.mcu.rom[13'h11d]} <= poke_data[0] ? 24'hcd187b : 24'hb6a448;
+        else if (poke) dut.board.io.cuda_host.cuda.board.mcu.ram[poke_addr - 9'h090] <= poke_data;
     assign cuda_flags = {dut.board.io.cuda_treq, dut.board.io.cuda_host.cuda.board.mcu.ram[9'h012]};
     assign cuda_addr = dut.board.io.cuda_host.cuda.board.mcu.cpu_addr;
 

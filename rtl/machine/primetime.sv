@@ -14,7 +14,7 @@ module primetime #(
     input logic [7:0] pa_in, pb_in,
     input logic ca1, ca2, cb1, cb2,
     output logic [7:0] pa_out, pb_out,
-    input logic cuda_enable, cuda_power_reset,
+    input logic cuda_enable, cuda_power_reset, cuda_start,
     output logic cuda_treq, cuda_cb1, cuda_cb2, cuda_host_reset_n, cuda_nmi_n,
     output logic cuda_i2c_scl, cuda_i2c_sda,
     input logic i2c_sda_release,        // targets outside, 1 = released
@@ -131,7 +131,7 @@ module primetime #(
     generate if (WITH_CUDA) begin : cuda_host
         wire sda_release;
         cuda_link #(.CLK_HZ(CLK_HZ), .ROM_FILE(ROM_FILE), .HOST_STORAGE(HOST_STORAGE)) cuda (
-            .clk, .reset(cuda_power_reset || !cuda_enable), .tip, .tack,
+            .clk, .reset(cuda_power_reset || !cuda_enable), .start(cuda_start), .tip, .tack,
             .via_data_release(!cb2_drive || cb2_out),
             .treq(cuda_treq), .via_clock(cuda_cb1), .via_data(cuda_cb2),
             .host_reset_n(cuda_host_reset_n), .nmi_n(cuda_nmi_n),
