@@ -62,6 +62,8 @@ module DSPPC603_mmu
 	input  logic        i_req,
 	input  logic [31:0] i_addr,
 	input  logic [31:0] i_addr_next,
+	output logic [19:0] i_xl_page,           // entering translation register
+	input  logic        i_xl_match,          // registered alongside the fetch PC
 	input  logic        i_cancel,             // discard an ungranted speculative walk
 	output logic        i_gnt,
 	output logic        i_rvalid,
@@ -462,18 +464,25 @@ end
 // SR, TLB or MSR[IR,PR] write landed at its edge). A fetch into a page other
 // than the one translated costs one more cycle than before.
 xl_t         ixl_now, ixl_q;
-logic [19:0] ixl_page_q;
+assign i_xl_page = i_page_q;
 logic        ixl_valid_q;
 assign ixl_now = translate(i_ir_q, 1'b1, 1'b0, 1'b0, i_pr_q, {i_page_q, 12'd0}, ibat_q, i_sr_q,
                            itlb_valid[i_page_q[TLB_BITS-1:0]], itlb_q);
 always_ff @(posedge clk) begin
 	ixl_q       <= ixl_now;
-	ixl_page_q  <= i_page_q;
 	ixl_valid_q <= ~reset & (i_sr_seg == i_page_q[19:16]) & ~i_stale & ~i_tlb_collision &
 	               ~(w_we & w_side) & ~tlbie & ~sr_changed & ~ibat_write &
 	               (msr_ir == i_ir_q) & (msr_pr == i_pr_q);
 end
-wire i_xl_fresh = ixl_valid_q & (ixl_page_q == i_addr[31:12]);
+wire i_xl_fresh = ixl_valid_q & i_xl_match;
+/* synthesis translate_off */
+logic [19:0] ixl_page_q;
+always_ff @(posedge clk) begin
+	ixl_page_q <= i_page_q;
+	if (~reset & (i_xl_match != (ixl_page_q == i_addr[31:12])))
+		$fatal(1, "registered instruction page match differs from the fetch PC");
+end
+/* synthesis translate_on */
 // with translation off the address is used as it is (ixl_q may be stale then)
 always_comb begin
 	ixl = ixl_q;

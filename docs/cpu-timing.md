@@ -124,7 +124,19 @@ In A11's fit 18 of the 20 worst paths go from the forwarded address (`wb_result[
 - **The MMU's cancel leaves the misaligned address out** (`mu_cancel`). That operation has asked for nothing, and an assertion checks that no older access is waiting for a translation.
 - **fadd's distance is found as the operands are loaded** (`a_dist`, `a_over`, `a_lost`), from the two exponents, so the shifter starts from registers. The risk is at the other end: the exponents come out of EX's forwarding, now in front of a three-way sum.
 
-The regression passes with output identical to 1ccddab's, cycle counts included, and the machine's first 500 ms in simulation are identical too. It takes misaligned exceptions, but never one with a forwarded address: that case rests on the assertion that compares `ea_low_nz` with the adder for every operation in EX. Not fitted yet and not through Quartus' elaboration.
+The regression passes with output identical to 1ccddab's, cycle counts included, and the machine's first 500 ms in simulation are identical too. It takes misaligned exceptions, but never one with a forwarded address: that case rests on the assertion that compares `ea_low_nz` with the adder for every operation in EX.
+
+## Five paths at 75 MHz
+
+The Dec 27 09:28 whole-machine fit (seed 1, slow 100 °C) reached 65.89 MHz. Worst setup slack was −1.844 ns, total negative slack −308.883 ns. The alignment and `ez` paths above left the worst twenty. Counting the worst path to each of 677 failing endpoints, three sources account for 481 of them.
+
+- **MEM** (294 from `S_HOLD0`). Interrupt eligibility is computed separately from the bus state. A payload entering MEM implies EX is ready, so the new slot's address and load dependencies can use ID's valid and hold directly. The retained slot gets its own matches.
+- **Instruction translation** (100 from `ixl_page_q`). Compare the page entering the translation register with the possible next PCs in parallel. Register the selected match alongside the PC, including stalls and redirects. The translation's invalidation rules are unchanged.
+- **Prediction** (87 from `pred_hold`). Qualify held hits and live reads at the preceding edge. A held folded branch still checks its epoch and MSR on every cycle.
+- **FPU** (−1.844 ns from `lz_q[1]` to `sk_q`, 10.470 ns of wiring). Select the leading bit by group and position beside the normalization shifter to steer the correction.
+- **Fetch** (−1.741 ns from `fetch_stage_head` to `id_dec_q.rb_rd`). Decode rB use and the immediate in each slot before selecting the head.
+
+The full CPU regression output matches the pre-change run byte for byte, including reported cycle counts. Simulation checks the changed decisions against their old expressions. Quartus 17 elaborates the CPU. Timing is unmeasured for these changes. Watch the new page match and predictor enables for late inputs from the grant and redirect.
 
 ## The next cut
 

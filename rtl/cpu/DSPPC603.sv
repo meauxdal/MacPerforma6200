@@ -822,7 +822,7 @@ wire [BTB_SET_BITS-1:0] btb_ridx = br_taken ? (btb_rd_tgt ? btb_tgt_idx : btb_ah
 // The rows are read ahead for the predicted next address without waiting
 // for the fetch's grant; when the fetch then waited (pred_hold), the rows of
 // the address still being fetched come from these registers instead.
-logic pred_hold;
+logic pred_hold, pred_hold_d, btb_live;
 btb_meta_t btb_meta_hold0, btb_meta_hold1;
 logic [29:0] btb_target_hold0, btb_target_hold1;
 logic [BTB_SET_BITS-1:0] btb_hold_idx;
@@ -840,11 +840,14 @@ function automatic logic btb_hit_of(input btb_meta_t m, input logic [BTB_TAGW-1:
                                     input logic [3:0] ep, input logic ir);
 	btb_hit_of = m.valid & (m.tag == t) & fold_ok(m, ep, ir);
 endfunction
-wire btb_fresh_rd = btb_read_valid & (btb_read_idx == btb_idx);
+// Qualify held hits and live RAM reads at the edge. The high-fanout row
+// select then need not steer the tag match as well. Recheck folded hits
+// even on the second and subsequent cycles of a stall.
+wire btb_fresh_rd = btb_live & (btb_read_idx == btb_idx);
 logic btb_hit0_q, btb_hit1_q;
-wire btb_hit0 = pred_hold ? (btb_hit0_q & fold_ok(btb_meta_hold0, fold_epoch, msr[MSR_IR])) :
+wire btb_hit0 = (btb_hit0_q & fold_ok(btb_meta_hold0, fold_epoch, msr[MSR_IR])) |
                 btb_fresh_rd & btb_hit_of(btb_meta_ram0, pc_f[31:BTB_SET_BITS+2], fold_epoch, msr[MSR_IR]);
-wire btb_hit1 = pred_hold ? (btb_hit1_q & fold_ok(btb_meta_hold1, fold_epoch, msr[MSR_IR])) :
+wire btb_hit1 = (btb_hit1_q & fold_ok(btb_meta_hold1, fold_epoch, msr[MSR_IR])) |
                 btb_fresh_rd & btb_hit_of(btb_meta_ram1, pc_f[31:BTB_SET_BITS+2], fold_epoch, msr[MSR_IR]);
 wire btb_hit = btb_hit0 | btb_hit1;
 wire btb_way = btb_hit0 ? 1'b0 : btb_hit1 ? 1'b1 :
@@ -898,7 +901,7 @@ wire [11:0] itt_idx_f = (pc_f[13:2] ^ itt_spec_h) & 12'((ITT_N - 1));     // thi
 logic [11:0] itt_ridx;                                                     // the next one's, read now (below)
 // (the row's match compared from the RAM's output; while the fetch waits,
 // last cycle's match, as for the BTB)
-wire itt_match = pred_hold ? itt_hit_q :
+wire itt_match = itt_hit_q |
                  itt_read_valid & (itt_ram_idx == itt_idx_f) & (itt_tag_ram == pc_f[ITT_BITS+2 +: 8]);
 wire itt_use = (ITT_BITS != 0) & btb_itt & itt_match;
 
@@ -970,8 +973,9 @@ always_ff @(posedge clk) begin
 	btb_target_ram0 <= btb_target0[btb_ridx];
 	btb_target_ram1 <= btb_target1[btb_ridx];
 	btb_read_idx <= btb_ridx;
-	btb_hit0_q <= btb_hit0;
-	btb_hit1_q <= btb_hit1;
+	btb_live <= ~reset & ~btb_sweep & ~pred_hold_d;
+	btb_hit0_q <= pred_hold_d & btb_hit0;
+	btb_hit1_q <= pred_hold_d & btb_hit1;
 	btb_meta_hold0 <= btb_meta_r0;
 	btb_meta_hold1 <= btb_meta_r1;
 	btb_target_hold0 <= btb_target_q0;
@@ -1093,11 +1097,50 @@ always_ff @(posedge clk) begin
 	far_pc_q <= redir_pc;
 end
 wire [31:0] pc_next = reset ? reset_pc : far_q ? far_pc_q : redir_br ? next_pc : fetch_go ? pred_pc : pc_f;
+// Match the page being translated against each possible next PC in
+// parallel. The grant and redirects select one bit alongside pc_f.
+// Keep the tag comparison off the grant -> PC feedback path.
+wire [19:0] xl_page;
+logic xl_match_q;
+logic [1:0] xl_way;
+wire xl_seq = xl_page == pc_f4[31:12];
+wire xl_skip = xl_page == pc_f8[31:12];
+wire xl_itt = xl_page == itt_tgt_q[29:10];
+wire xl_ras = xl_page == ras_read_target[31:12];
+always_comb
+	for (int w = 0; w < 2; w++)
+		xl_way[w] = ~pred_w_taken[w] ? (pred_w_cf[w] ? xl_skip : xl_seq) :
+		            pred_w_itt[w] ? xl_itt : pred_w_ras[w] ? xl_ras : (xl_page == pred_w_tgt[w][29:10]);
+wire xl_pred = btb_hit0 ? xl_way[0] : btb_hit1 ? xl_way[1] : xl_seq;
+always_ff @(posedge clk)
+	xl_match_q <= reset ? (xl_page == reset_pc[31:12]) : far_q ? (xl_page == far_pc_q[31:12]) :
+	              redir_br ? (xl_page == next_pc[31:12]) : fetch_go ? xl_pred : (xl_page == pc_f[31:12]);
 // The BTB and ITT read ahead for the predicted next address whenever the
 // fetch asks, not waiting for its grant (behind the MMU's translation of
 // pc_f); a fetch that then waits keeps its rows in registers (pred_hold).
 wire ahead_go = if_req;
-always_ff @(posedge clk) pred_hold <= ahead_go & ~fetch_go & ~redir & ~redir_br & ~reset;
+assign pred_hold_d = ahead_go & ~fetch_go & ~redir & ~redir_br & ~reset;
+always_ff @(posedge clk) pred_hold <= pred_hold_d;
+/* synthesis translate_off */
+logic prev_hit0, prev_hit1, prev_itt, prev_live;
+always_ff @(posedge clk) begin
+	prev_hit0 <= btb_hit0;
+	prev_hit1 <= btb_hit1;
+	prev_itt <= itt_match;
+	prev_live <= ~reset;
+	if (~reset) begin
+		if (btb_hit0 != (pred_hold ? (prev_hit0 & fold_ok(btb_meta_hold0, fold_epoch, msr[MSR_IR])) :
+		    btb_fresh & btb_hit_of(btb_meta_ram0, pc_f[31:BTB_SET_BITS+2], fold_epoch, msr[MSR_IR])))
+			$fatal(1, "BTB way 0 changed across fetch hold");
+		if (btb_hit1 != (pred_hold ? (prev_hit1 & fold_ok(btb_meta_hold1, fold_epoch, msr[MSR_IR])) :
+		    btb_fresh & btb_hit_of(btb_meta_ram1, pc_f[31:BTB_SET_BITS+2], fold_epoch, msr[MSR_IR])))
+			$fatal(1, "BTB way 1 changed across fetch hold");
+		if (itt_match != (pred_hold ? prev_itt :
+		    prev_live & (itt_ram_idx == itt_idx_f) & (itt_tag_ram == pc_f[ITT_BITS+2 +: 8])))
+			$fatal(1, "ITT match changed across fetch hold");
+	end
+end
+/* synthesis translate_on */
 wire [31:0] pc_ahead = ahead_go ? pred_pc : pc_f;
 logic [1:0][BTB_SET_BITS-1:0] pred_w_idx;
 logic [1:0][11:0] pred_w_ittx;
@@ -1221,7 +1264,24 @@ always_ff @(posedge clk)
 	if (~reset & id_valid & ~id_isi & ((id_dec.valid != id_dec_c.valid) | (id_dec.valid & (id_dec != id_dec_c))))
 		$fatal(1, "ID's registered decode differs from its instruction's");
 /* synthesis translate_on */
-DSPPC603_decode #(.CLEAR (1'b0)) fetch_decode (.insn(fetch_word.insn), .dec(fetch_dec));
+// Decode the long rB decision and immediate separately for each queue
+// slot. The head selects the results, not the decoder inputs. Only these
+// fields of each slot's decoder are used, leaving one shared main decode.
+dec_t fetch_shared;
+DSPPC603_decode #(.CLEAR (1'b0)) fetch_decode (.insn(fetch_word.insn), .dec(fetch_shared));
+dec_t slot0, slot1;
+DSPPC603_decode #(.CLEAR (1'b0)) decode_slot0 (.insn(fetch_stage[0].insn), .dec(slot0));
+DSPPC603_decode #(.CLEAR (1'b0)) decode_slot1 (.insn(fetch_stage[1].insn), .dec(slot1));
+always_comb begin
+	fetch_dec = fetch_shared;
+	fetch_dec.rb_rd = fetch_stage_head ? slot1.rb_rd : slot0.rb_rd;
+	fetch_dec.imm = fetch_stage_head ? slot1.imm : slot0.imm;
+end
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & fetch_deliver & (fetch_dec != fetch_shared))
+		$fatal(1, "fetch slot predecode differs from the delivered instruction");
+/* synthesis translate_on */
 wire fetch_completion_simple = fetch_dec.valid & (fetch_dec.unit == UNIT_ALU) &
     (fetch_dec.seq == SEQ_NONE) & fetch_dec.rd_wr & ~fetch_dec.rc_rd &
     ~fetch_dec.priv & ~fetch_dec.fp_use & ~fetch_dec.trap &
@@ -2457,8 +2517,8 @@ always_ff @(posedge clk) begin
 	itt_tag_hold <= itt_tag_q;
 	itt_tgt_hold <= itt_tgt_q;
 	itt_hold_idx <= itt_read_idx;
-	itt_hit_q <= itt_match;
-	itt_read_valid <= ~reset;
+	itt_hit_q <= pred_hold_d & itt_match;
+	itt_read_valid <= ~reset & ~pred_hold_d;
 	if (itt_c_q) begin
 		itt_tag_mem[itt_c_idx_q[ITT_BITS-1:0]] <= itt_c_tag_q;
 		itt_tgt_mem[itt_c_idx_q[ITT_BITS-1:0]] <= itt_c_tgt_q;
@@ -3191,24 +3251,24 @@ wire id_byp_a = ex_valid & ex_byp & id_uop_f.ra_rd & ((ex_dec.rd_wr & ~ex_dec.me
                                                       (ex_dec.upd & (ex_dec.ra == id_uop_f.ra)));
 wire id_byp_b = ex_valid & ex_byp & id_uop_f.rb_rd & ~id_uop_f.b_imm &
                 ((ex_dec.rd_wr & ~ex_dec.mem_rd & (ex_dec.rd == id_uop_f.rb)) | (ex_dec.upd & (ex_dec.ra == id_uop_f.rb)));
-function automatic logic [14:0] fwd_sel(input dec_t d, input logic from_id);
+function automatic logic [14:0] fwd_sel(input dec_t d, input logic from_id, pop, take);
 	logic [5:0] c_pop, c_ex, c_mem, m_mem, m_wb;
 	logic [2:0] u_ex, u_mem, u;
 	c_pop = (~completion_queue[completion_head].fp | cq_h_we) ? rd_match(d, completion_queue[completion_head].rd) : 6'd0;
 	c_ex  = ex_rd_wr  ? rd_match(d, ex_rd)  : 6'd0;
 	c_mem = (mem_valid & mem_rd_wr) ? rd_match(d, mem_rd) : 6'd0;
 	if (from_id & ex_byp & ~ex_dec.mem_rd) c_ex[5:4] = 2'd0;                 // (ID has taken it: id_byp_a)
-	m_mem = completion_pop ? c_pop : mem_payload_take ? c_ex : c_mem;
+	m_mem = pop ? c_pop : take ? c_ex : c_mem;
 	m_wb  = fwd_wb_v ? rd_match(d, fwd_wb_rd) : 6'd0;
 	if (from_id & ~mo_valid & ~mem_load) m_wb[5:3] = 3'd0;   // (ID has taken it: mem_gives)
 	if (from_id) m_wb[5:4] = m_wb[5:4] & ~{id_byp_a, id_byp_b};   // (... or the newer one from EX)
 	u_ex  = ex_dec.upd ? ra_match(d, ex_dec.ra)  : 3'd0;
 	u_mem = (mem_valid & mem_upd) ? ra_match(d, mem_upd_ra) : 3'd0;
 	if (from_id & ex_byp) u_ex[2:1] = 2'd0;
-	u     = completion_pop ? 3'd0 : mem_payload_take ? u_ex : u_mem;
+	u     = pop ? 3'd0 : take ? u_ex : u_mem;
 	fwd_sel = {m_mem, m_wb, u};
 endfunction
-wire [14:0] fwd_sel_id = fwd_sel(id_uop_f, 1'b1);
+wire [14:0] fwd_sel_id = fwd_sel(id_uop_f, 1'b1, completion_pop, mem_payload_take);
 // EX's dependency on the older MEM slot (mo_dep): what mo_rd/mo_upd_ra will be
 // next cycle is MEM's newer slot's at a take, else the older slot's own; the
 // matches of ID's and EX's operands against both are found from registers and
@@ -3238,20 +3298,44 @@ function automatic logic [4:0] dep_sel(input dec_t d);   // {older slot: pop, EX
 	dep_sel = {|(old_mem & ~mem_mask(c_pop, 3'd0)), |(old_mem & ~mem_mask(c_ex, u_ex)), |(old_mo & ~mem_mask(c_mem, u_mem)),
 	           ex_dec.mem_rd & (|c_ex), mem_load & (|c_mem)};
 endfunction
-wire [14:0] fwd_sel_ex = fwd_sel(ex_dec, 1'b0);
+wire [14:0] fwd_sel_ex = fwd_sel(ex_dec, 1'b0, completion_pop, mem_payload_take);
 wire [4:0] dep_sel_id = dep_sel(id_uop_f), dep_sel_ex = dep_sel(ex_dec);
 wire [4:0] dep_sel_nx = id_to_ex ? dep_sel_id : dep_sel_ex;
 logic mo_dep_q;
-// (an access whose A or B is made in MEM: once its operands are captured, no more)
+// At a payload take EX is ready by construction and a pop is excluded.
+// At no take the old MEM slot supplies the matches. Compute both sets
+// before the late completion/interrupt decision reaches the enables.
+function automatic logic ea_match(input dec_t d, input logic from_id, take);
+	logic [14:0] f;
+	f = fwd_sel(d, from_id, 1'b0, take);
+	ea_match = (d.mem_rd | d.mem_wr) & (|{f[14:13], f[2:1]}) &
+	           (from_id | ~(ea_held | (ea_fwd & ~ex_stall_ops)));
+endfunction
+wire take_id = id_valid & ~id_hold;
+wire new_id = ea_match(id_uop_f, 1'b1, 1'b1);
+wire new_ex = ea_match(ex_dec, 1'b0, 1'b1);
+wire own_id = ea_match(id_uop_f, 1'b1, 1'b0);
+wire own_ex = ea_match(ex_dec, 1'b0, 1'b0);
+wire ea_new_d = mem_payload_take & (take_id ? new_id : new_ex);
+wire ea_own_d = ~mem_take & (id_to_ex ? own_id : own_ex);
+wire wait_new_d = mem_payload_take & (take_id ? (new_id | dep_sel_id[1]) : (new_ex | dep_sel_ex[1]));
+wire wait_own_d = ~mem_take & (id_to_ex ? (own_id | dep_sel_id[0]) : (own_ex | dep_sel_ex[0]));
+/* synthesis translate_off */
 wire id_ea_nx = (id_uop_f.mem_rd | id_uop_f.mem_wr) & (|{fwd_sel_id[14:13], fwd_sel_id[2:1]});
 wire ex_ea_nx = (ex_dec.mem_rd | ex_dec.mem_wr) & (|{fwd_sel_ex[14:13], fwd_sel_ex[2:1]}) &
                 ~(ea_held | (ea_fwd & ~ex_stall_ops));
 wire ea_nx    = id_to_ex ? id_ea_nx : ex_ea_nx;
+always_ff @(posedge clk)
+	if (~reset & ({ea_new_d, ea_own_d, wait_new_d, wait_own_d} !=
+	              {mem_payload_take & ea_nx, ~mem_take & ea_nx,
+	               mem_payload_take & (ea_nx | dep_sel_nx[1]), ~mem_take & (ea_nx | dep_sel_nx[0])}))
+		$fatal(1, "MEM forwarding or wait changed at a slot transition");
+/* synthesis translate_on */
 always_ff @(posedge clk) begin
-	ea_new_q   <= mem_payload_take & ea_nx;
-	ea_own_q   <= ~mem_take & ea_nx;
-	wait_new_q <= mem_payload_take & (ea_nx | dep_sel_nx[1]);
-	wait_own_q <= ~mem_take & (ea_nx | dep_sel_nx[0]);
+	ea_new_q   <= ea_new_d;
+	ea_own_q   <= ea_own_d;
+	wait_new_q <= wait_new_d;
+	wait_own_q <= wait_own_d;
 	mo_dep_q <= mem_take ? (completion_pop ? dep_sel_nx[4] : dep_sel_nx[3]) : dep_sel_nx[2];
 	ld_new_q <= mem_take & ~completion_pop & dep_sel_nx[1];
 	ld_own_q <= ~mem_take & dep_sel_nx[0];
@@ -3680,7 +3764,9 @@ assign mu_accept = mu_valid & mu_ready;
 // newer's (the only one) at its answer, or now if it is no access. An
 // access in the older slot has had its last grant: it is not interrupted
 // and cannot fault.
-assign mem_irq = ~mo_valid & mem_valid & mem_first & mu_pending & msr[MSR_EE] & (irq_in | dec_pending);
+// Leave the bus state out of the eligibility decode until the final gate.
+(* keep = "true" *) wire mem_irq_eligible = ~mo_valid & mem_valid & mem_first & msr[MSR_EE] & (irq_in | dec_pending);
+assign mem_irq = mu_pending & mem_irq_eligible;
 // (found for a hit and for a miss, the tag compare then only choosing)
 wire mem_leave_hit  = mo_valid ? mu_resp_hit  : mem_valid & (~mem_mem | mu_resp_hit  | mem_irq);
 wire mem_leave_miss = mo_valid ? mu_resp_miss : mem_valid & (~mem_mem | mu_resp_miss | mem_irq);
@@ -3709,6 +3795,8 @@ DSPPC603_mmu #(.TLB_BITS (TLB_BITS), .CANDIDATE_D_ADDR (1'b1)) mmu
 	.i_addr      (if_addr),
 	.i_cancel    (redir),
 	.i_addr_next ({pred_pc[31:3], pred_pc[2:0] ^ le_inst}),
+	.i_xl_page   (xl_page),
+	.i_xl_match  (xl_match_q),
 	.i_gnt       (if_gnt),
 	.i_rvalid    (if_rvalid),
 	.i_rdata     (if_rdata),

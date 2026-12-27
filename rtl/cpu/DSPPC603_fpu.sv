@@ -725,7 +725,22 @@ wire [161:0] norm_raw = r_q << lz_q;
 // An effective addition's count assumed a carry into the place above, an
 // effective subtraction's no lost place: one more place when the top is
 // zero (every other count is exact).
-wire         n_fix = ~norm_raw[161] & ~rzero_q;
+// Select the leading bit independently of the barrel shifter. Compare
+// the group and bit in parallel so the correction can steer both the
+// significand and sticky bits as soon as the shift finishes.
+wire [175:0] top_window = {r_q, 14'd0};
+wire [15:0] top_mask = 16'h8000 >> lz_q[3:0];
+logic [10:0] top_groups;
+always_comb
+	for (int g = 0; g < 11; g++)
+		top_groups[g] = (lz_q[7:4] == 4'(g)) & (|(top_window[175-16*g -: 16] & top_mask));
+(* keep = "true" *) wire norm_msb = |top_groups;
+wire         n_fix = ~norm_msb & ~rzero_q;
+/* synthesis translate_off */
+always_ff @(posedge clk)
+	if (~reset & (norm_msb != norm_raw[161]))
+		$fatal(1, "normalization correction differs from the shifted top bit");
+/* synthesis translate_on */
 wire [161:0] norm  = n_fix ? {norm_raw[160:0], 1'b0} : norm_raw;
 // The sticky bits: any of norm_raw's low k bits, which are r_q's bits below
 // k - lz_q, tested there under a mask beside the shift, not behind it. With
